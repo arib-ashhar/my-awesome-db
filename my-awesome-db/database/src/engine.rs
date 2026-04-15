@@ -280,26 +280,17 @@ impl<DR: Read, DW: Write, MR: Read, MW: Write> DatabaseEngine<DR, DW, MR, MW> {
 
         let leftRelation = self.executeNode(crossData.left.as_ref(), &leftRequiredColumns)?;
         let rightRelation = self.executeNode(crossData.right.as_ref(), &rightRequiredColumns)?;
-        let leftRows = self.materializeRelationRows(&leftRelation)?;
-
         let combinedSchema = combineSchemas(&leftRelation.schema, &rightRelation.schema);
         let outputSchema = combinedSchema.projectToRequired(requiredColumns)?;
         let outputIndexes = combinedSchema.indexesForRequired(requiredColumns)?;
-        let mut relationWriter = RelationWriter::new(outputSchema.clone(), self.spillThresholdBytes);
-
-        for leftRow in &leftRows {
-            let mut rightCursor = RowCursor::new(&rightRelation);
-            while let Some(rightRow) = rightCursor.nextRow(&mut self.diskClient)? {
-                let joinedRow = combineRows(leftRow, &rightRow);
-                relationWriter.pushRow(
-                    projectRow(&joinedRow, &outputIndexes),
-                    &mut self.diskClient,
-                    &mut self.nextScratchBlockId,
-                )?;
-            }
-        }
-
-        relationWriter.finish(&mut self.diskClient, &mut self.nextScratchBlockId)
+        self.executeNestedLoopProduct(
+            &leftRelation,
+            &rightRelation,
+            &combinedSchema,
+            &[],
+            &outputSchema,
+            &outputIndexes,
+        )
     }
 
     fn executeFilterOverCross(
@@ -373,10 +364,10 @@ impl<DR: Read, DW: Write, MR: Read, MW: Write> DatabaseEngine<DR, DW, MR, MW> {
         let mut rightRelation = self.executeNode(crossData.right.as_ref(), &rightRequiredColumns)?;
 
         if !leftPredicates.is_empty() {
-            leftRelation = filterMaterializedRelation(self.materializeRelationRows(&leftRelation)?, leftRelation.schema.clone(), &leftPredicates)?;
+            leftRelation = self.filterRelation(&leftRelation, &leftPredicates)?;
         }
         if !rightPredicates.is_empty() {
-            rightRelation = filterMaterializedRelation(self.materializeRelationRows(&rightRelation)?, rightRelation.schema.clone(), &rightPredicates)?;
+            rightRelation = self.filterRelation(&rightRelation, &rightPredicates)?;
         }
 
         let combinedSchema = combineSchemas(&leftRelation.schema, &rightRelation.schema);
@@ -398,23 +389,14 @@ impl<DR: Read, DW: Write, MR: Read, MW: Write> DatabaseEngine<DR, DW, MR, MW> {
             );
         }
 
-        let leftRows = self.materializeRelationRows(&leftRelation)?;
-        let mut relationWriter = RelationWriter::new(outputSchema.clone(), self.spillThresholdBytes);
-        for leftRow in &leftRows {
-            let mut rightCursor = RowCursor::new(&rightRelation);
-            while let Some(rightRow) = rightCursor.nextRow(&mut self.diskClient)? {
-                let joinedRow = combineRows(leftRow, &rightRow);
-                if evaluatePredicates(&combinedSchema, &joinedRow, &crossPredicates)? {
-                    relationWriter.pushRow(
-                        projectRow(&joinedRow, &outputIndexes),
-                        &mut self.diskClient,
-                        &mut self.nextScratchBlockId,
-                    )?;
-                }
-            }
-        }
-
-        relationWriter.finish(&mut self.diskClient, &mut self.nextScratchBlockId)
+        self.executeNestedLoopProduct(
+            &leftRelation,
+            &rightRelation,
+            &combinedSchema,
+            &crossPredicates,
+            &outputSchema,
+            &outputIndexes,
+        )
     }
 
     fn canSkipSort(&self, schema: &RelationSchema, sortSpecs: &[SortSpec]) -> bool {
@@ -729,6 +711,54 @@ impl<DR: Read, DW: Write, MR: Read, MW: Write> DatabaseEngine<DR, DW, MR, MW> {
         relationWriter.finish(&mut self.diskClient, &mut self.nextScratchBlockId)
     }
 
+    fn executeNestedLoopProduct(
+        &mut self,
+        leftRelation: &Relation,
+        rightRelation: &Relation,
+        combinedSchema: &RelationSchema,
+        predicates: &[Predicate],
+        outputSchema: &RelationSchema,
+        outputIndexes: &[usize],
+    ) -> Result<Relation> {
+        let leftRowCount = relationRowCount(leftRelation);
+        let rightRowCount = relationRowCount(rightRelation);
+        let mut relationWriter = RelationWriter::new(outputSchema.clone(), self.spillThresholdBytes);
+
+        if leftRowCount <= rightRowCount {
+            let leftRows = self.materializeRelationRows(leftRelation)?;
+            for leftRow in &leftRows {
+                let mut rightCursor = RowCursor::new(rightRelation);
+                while let Some(rightRow) = rightCursor.nextRow(&mut self.diskClient)? {
+                    let joinedRow = combineRows(leftRow, &rightRow);
+                    if evaluatePredicates(combinedSchema, &joinedRow, predicates)? {
+                        relationWriter.pushRow(
+                            projectRow(&joinedRow, outputIndexes),
+                            &mut self.diskClient,
+                            &mut self.nextScratchBlockId,
+                        )?;
+                    }
+                }
+            }
+        } else {
+            let rightRows = self.materializeRelationRows(rightRelation)?;
+            for rightRow in &rightRows {
+                let mut leftCursor = RowCursor::new(leftRelation);
+                while let Some(leftRow) = leftCursor.nextRow(&mut self.diskClient)? {
+                    let joinedRow = combineRows(&leftRow, rightRow);
+                    if evaluatePredicates(combinedSchema, &joinedRow, predicates)? {
+                        relationWriter.pushRow(
+                            projectRow(&joinedRow, outputIndexes),
+                            &mut self.diskClient,
+                            &mut self.nextScratchBlockId,
+                        )?;
+                    }
+                }
+            }
+        }
+
+        relationWriter.finish(&mut self.diskClient, &mut self.nextScratchBlockId)
+    }
+
     fn partitionRelation(
         &mut self,
         relation: &Relation,
@@ -802,6 +832,18 @@ impl<DR: Read, DW: Write, MR: Read, MW: Write> DatabaseEngine<DR, DW, MR, MW> {
             schema: relation.schema,
             storage: RelationStorage::Scratch(scratchRelation),
         })
+    }
+
+    fn filterRelation(&mut self, relation: &Relation, predicates: &[Predicate]) -> Result<Relation> {
+        let mut relationWriter = RelationWriter::new(relation.schema.clone(), self.spillThresholdBytes);
+        let mut rowCursor = RowCursor::new(relation);
+        while let Some(row) = rowCursor.nextRow(&mut self.diskClient)? {
+            if evaluatePredicates(&relation.schema, &row, predicates)? {
+                relationWriter.pushRow(row, &mut self.diskClient, &mut self.nextScratchBlockId)?;
+            }
+        }
+
+        relationWriter.finish(&mut self.diskClient, &mut self.nextScratchBlockId)
     }
 
     fn materializeRelationRows(&mut self, relation: &Relation) -> Result<Vec<Row>> {
@@ -1500,20 +1542,6 @@ fn resolveJoinIndexes(
     Ok(indexes)
 }
 
-fn filterMaterializedRelation(
-    rows: Vec<Row>,
-    schema: RelationSchema,
-    predicates: &[Predicate],
-) -> Result<Relation> {
-    let mut outputRows = Vec::new();
-    for row in rows {
-        if evaluatePredicates(&schema, &row, predicates)? {
-            outputRows.push(row);
-        }
-    }
-    Ok(Relation::fromMemory(schema, outputRows))
-}
-
 fn compareRows(
     schema: &RelationSchema,
     leftRow: &Row,
@@ -1665,6 +1693,13 @@ fn partitionIndexForRow(row: &Row, indexes: &[usize], partitionCount: usize) -> 
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     rowKey.hash(&mut hasher);
     (hasher.finish() as usize) % partitionCount
+}
+
+fn relationRowCount(relation: &Relation) -> u64 {
+    match &relation.storage {
+        RelationStorage::Memory(rows) => rows.len() as u64,
+        RelationStorage::Scratch(scratchRelation) => scratchRelation.rowCount,
+    }
 }
 
 fn formatValue(value: &Data) -> String {
