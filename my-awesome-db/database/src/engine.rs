@@ -648,67 +648,169 @@ impl<DR: Read, DW: Write, MR: Read, MW: Write> DatabaseEngine<DR, DW, MR, MW> {
         outputSchema: &RelationSchema,
         outputIndexes: &[usize],
     ) -> Result<Relation> {
-        let partitionCount = 16usize;
-        let leftPartitions = self.partitionRelation(leftRelation, leftKeyIndexes, partitionCount)?;
-        let rightPartitions = self.partitionRelation(rightRelation, rightKeyIndexes, partitionCount)?;
         let mut relationWriter = RelationWriter::new(outputSchema.clone(), self.spillThresholdBytes);
+        self.executePartitionedJoinRecursive(
+            leftRelation,
+            rightRelation,
+            leftKeyIndexes,
+            rightKeyIndexes,
+            residualPredicates,
+            combinedSchema,
+            outputIndexes,
+            0,
+            &mut relationWriter,
+        )?;
+
+        relationWriter.finish(&mut self.diskClient, &mut self.nextScratchBlockId)
+    }
+
+    fn executePartitionedJoinRecursive(
+        &mut self,
+        leftRelation: &Relation,
+        rightRelation: &Relation,
+        leftKeyIndexes: &[usize],
+        rightKeyIndexes: &[usize],
+        residualPredicates: &[Predicate],
+        combinedSchema: &RelationSchema,
+        outputIndexes: &[usize],
+        recursionDepth: usize,
+        relationWriter: &mut RelationWriter,
+    ) -> Result<()> {
+        let smallerRelationBytes = estimateRelationBytes(leftRelation, self.diskClient.blockSize as usize)
+            .min(estimateRelationBytes(rightRelation, self.diskClient.blockSize as usize));
+        let targetPartitionBytes = (self.spillThresholdBytes / 2).max(self.diskClient.blockSize as usize * 8);
+        let partitionCount = choosePartitionCount(smallerRelationBytes, targetPartitionBytes);
+
+        if partitionCount <= 1 || recursionDepth >= 3 {
+            return self.executeInMemoryHashJoin(
+                leftRelation,
+                rightRelation,
+                leftKeyIndexes,
+                rightKeyIndexes,
+                residualPredicates,
+                combinedSchema,
+                outputIndexes,
+                relationWriter,
+            );
+        }
+
+        let partitionSeed = recursionDepth as u64;
+        let leftPartitions =
+            self.partitionRelation(leftRelation, leftKeyIndexes, partitionCount, partitionSeed)?;
+        let rightPartitions =
+            self.partitionRelation(rightRelation, rightKeyIndexes, partitionCount, partitionSeed)?;
 
         for partitionIndex in 0..partitionCount {
-            let leftRows = self.readRowsFromScratch(&leftRelation.schema, &leftPartitions[partitionIndex])?;
-            let rightRows = self.readRowsFromScratch(&rightRelation.schema, &rightPartitions[partitionIndex])?;
+            if leftPartitions[partitionIndex].rowCount == 0 || rightPartitions[partitionIndex].rowCount == 0 {
+                continue;
+            }
 
-            if leftRows.len() <= rightRows.len() {
-                let mut leftHashMap = HashMap::<RowKey, Vec<Row>>::new();
-                for leftRow in &leftRows {
-                    leftHashMap
-                        .entry(RowKey::fromRow(leftRow, leftKeyIndexes))
-                        .or_default()
-                        .push(leftRow.clone());
-                }
+            let leftPartitionRelation = Relation {
+                schema: leftRelation.schema.clone(),
+                storage: RelationStorage::Scratch(leftPartitions[partitionIndex].clone()),
+            };
+            let rightPartitionRelation = Relation {
+                schema: rightRelation.schema.clone(),
+                storage: RelationStorage::Scratch(rightPartitions[partitionIndex].clone()),
+            };
+            let smallerPartitionBytes =
+                estimateRelationBytes(&leftPartitionRelation, self.diskClient.blockSize as usize)
+                    .min(estimateRelationBytes(&rightPartitionRelation, self.diskClient.blockSize as usize));
 
-                for rightRow in &rightRows {
-                    let rowKey = RowKey::fromRow(rightRow, rightKeyIndexes);
-                    if let Some(leftRowsForKey) = leftHashMap.get(&rowKey) {
-                        for leftRow in leftRowsForKey {
-                            let joinedRow = combineRows(leftRow, rightRow);
-                            if evaluatePredicates(combinedSchema, &joinedRow, residualPredicates)? {
-                                relationWriter.pushRow(
-                                    projectRow(&joinedRow, outputIndexes),
-                                    &mut self.diskClient,
-                                    &mut self.nextScratchBlockId,
-                                )?;
-                            }
+            if smallerPartitionBytes > targetPartitionBytes && recursionDepth < 3 {
+                self.executePartitionedJoinRecursive(
+                    &leftPartitionRelation,
+                    &rightPartitionRelation,
+                    leftKeyIndexes,
+                    rightKeyIndexes,
+                    residualPredicates,
+                    combinedSchema,
+                    outputIndexes,
+                    recursionDepth + 1,
+                    relationWriter,
+                )?;
+            } else {
+                self.executeInMemoryHashJoin(
+                    &leftPartitionRelation,
+                    &rightPartitionRelation,
+                    leftKeyIndexes,
+                    rightKeyIndexes,
+                    residualPredicates,
+                    combinedSchema,
+                    outputIndexes,
+                    relationWriter,
+                )?;
+            }
+        }
+
+        Ok(())
+    }
+
+    fn executeInMemoryHashJoin(
+        &mut self,
+        leftRelation: &Relation,
+        rightRelation: &Relation,
+        leftKeyIndexes: &[usize],
+        rightKeyIndexes: &[usize],
+        residualPredicates: &[Predicate],
+        combinedSchema: &RelationSchema,
+        outputIndexes: &[usize],
+        relationWriter: &mut RelationWriter,
+    ) -> Result<()> {
+        let leftRows = self.readAllRelationRows(leftRelation)?;
+        let rightRows = self.readAllRelationRows(rightRelation)?;
+
+        if leftRows.len() <= rightRows.len() {
+            let mut leftHashMap = HashMap::<RowKey, Vec<Row>>::new();
+            for leftRow in &leftRows {
+                leftHashMap
+                    .entry(RowKey::fromRow(leftRow, leftKeyIndexes))
+                    .or_default()
+                    .push(leftRow.clone());
+            }
+
+            for rightRow in &rightRows {
+                let rowKey = RowKey::fromRow(rightRow, rightKeyIndexes);
+                if let Some(leftRowsForKey) = leftHashMap.get(&rowKey) {
+                    for leftRow in leftRowsForKey {
+                        let joinedRow = combineRows(leftRow, rightRow);
+                        if evaluatePredicates(combinedSchema, &joinedRow, residualPredicates)? {
+                            relationWriter.pushRow(
+                                projectRow(&joinedRow, outputIndexes),
+                                &mut self.diskClient,
+                                &mut self.nextScratchBlockId,
+                            )?;
                         }
                     }
                 }
-            } else {
-                let mut rightHashMap = HashMap::<RowKey, Vec<Row>>::new();
-                for rightRow in &rightRows {
-                    rightHashMap
-                        .entry(RowKey::fromRow(rightRow, rightKeyIndexes))
-                        .or_default()
-                        .push(rightRow.clone());
-                }
+            }
+        } else {
+            let mut rightHashMap = HashMap::<RowKey, Vec<Row>>::new();
+            for rightRow in &rightRows {
+                rightHashMap
+                    .entry(RowKey::fromRow(rightRow, rightKeyIndexes))
+                    .or_default()
+                    .push(rightRow.clone());
+            }
 
-                for leftRow in &leftRows {
-                    let rowKey = RowKey::fromRow(leftRow, leftKeyIndexes);
-                    if let Some(rightRowsForKey) = rightHashMap.get(&rowKey) {
-                        for rightRow in rightRowsForKey {
-                            let joinedRow = combineRows(leftRow, rightRow);
-                            if evaluatePredicates(combinedSchema, &joinedRow, residualPredicates)? {
-                                relationWriter.pushRow(
-                                    projectRow(&joinedRow, outputIndexes),
-                                    &mut self.diskClient,
-                                    &mut self.nextScratchBlockId,
-                                )?;
-                            }
+            for leftRow in &leftRows {
+                let rowKey = RowKey::fromRow(leftRow, leftKeyIndexes);
+                if let Some(rightRowsForKey) = rightHashMap.get(&rowKey) {
+                    for rightRow in rightRowsForKey {
+                        let joinedRow = combineRows(leftRow, rightRow);
+                        if evaluatePredicates(combinedSchema, &joinedRow, residualPredicates)? {
+                            relationWriter.pushRow(
+                                projectRow(&joinedRow, outputIndexes),
+                                &mut self.diskClient,
+                                &mut self.nextScratchBlockId,
+                            )?;
                         }
                     }
                 }
             }
         }
 
-        relationWriter.finish(&mut self.diskClient, &mut self.nextScratchBlockId)
+        Ok(())
     }
 
     fn executeNestedLoopProduct(
@@ -764,6 +866,7 @@ impl<DR: Read, DW: Write, MR: Read, MW: Write> DatabaseEngine<DR, DW, MR, MW> {
         relation: &Relation,
         keyIndexes: &[usize],
         partitionCount: usize,
+        partitionSeed: u64,
     ) -> Result<Vec<ScratchRelation>> {
         let mut partitionWriters = (0..partitionCount)
             .map(|_| ScratchRelationWriter::new(self.diskClient.blockSize as usize))
@@ -772,7 +875,8 @@ impl<DR: Read, DW: Write, MR: Read, MW: Write> DatabaseEngine<DR, DW, MR, MW> {
         match &relation.storage {
             RelationStorage::Memory(rows) => {
                 for row in rows {
-                    let partitionIndex = partitionIndexForRow(row, keyIndexes, partitionCount);
+                    let partitionIndex =
+                        partitionIndexForRow(row, keyIndexes, partitionCount, partitionSeed);
                     partitionWriters[partitionIndex].pushRow(
                         row,
                         &mut self.diskClient,
@@ -799,7 +903,8 @@ impl<DR: Read, DW: Write, MR: Read, MW: Write> DatabaseEngine<DR, DW, MR, MW> {
                         }
 
                         let row = Row { values };
-                        let partitionIndex = partitionIndexForRow(&row, keyIndexes, partitionCount);
+                        let partitionIndex =
+                            partitionIndexForRow(&row, keyIndexes, partitionCount, partitionSeed);
                         partitionWriters[partitionIndex].pushRow(
                             &row,
                             &mut self.diskClient,
@@ -850,6 +955,15 @@ impl<DR: Read, DW: Write, MR: Read, MW: Write> DatabaseEngine<DR, DW, MR, MW> {
         match &relation.storage {
             RelationStorage::Memory(rows) => Ok(rows.clone()),
             RelationStorage::Scratch(scratchRelation) => self.readRowsFromScratch(&relation.schema, scratchRelation),
+        }
+    }
+
+    fn readAllRelationRows(&mut self, relation: &Relation) -> Result<Vec<Row>> {
+        match &relation.storage {
+            RelationStorage::Memory(rows) => Ok(rows.clone()),
+            RelationStorage::Scratch(scratchRelation) => {
+                self.readRowsFromScratch(&relation.schema, scratchRelation)
+            }
         }
     }
 
@@ -1172,6 +1286,7 @@ enum RelationStorage {
     Scratch(ScratchRelation),
 }
 
+#[derive(Clone)]
 struct ScratchRelation {
     blockIds: Vec<u64>,
     rowCount: u64,
@@ -1688,9 +1803,10 @@ fn pushUnique(values: &mut Vec<String>, value: &str) {
     }
 }
 
-fn partitionIndexForRow(row: &Row, indexes: &[usize], partitionCount: usize) -> usize {
+fn partitionIndexForRow(row: &Row, indexes: &[usize], partitionCount: usize, partitionSeed: u64) -> usize {
     let rowKey = RowKey::fromRow(row, indexes);
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    partitionSeed.hash(&mut hasher);
     rowKey.hash(&mut hasher);
     (hasher.finish() as usize) % partitionCount
 }
@@ -1700,6 +1816,22 @@ fn relationRowCount(relation: &Relation) -> u64 {
         RelationStorage::Memory(rows) => rows.len() as u64,
         RelationStorage::Scratch(scratchRelation) => scratchRelation.rowCount,
     }
+}
+
+fn estimateRelationBytes(relation: &Relation, blockSize: usize) -> usize {
+    match &relation.storage {
+        RelationStorage::Memory(rows) => estimateRowsBytes(rows),
+        RelationStorage::Scratch(scratchRelation) => scratchRelation.blockIds.len() * blockSize,
+    }
+}
+
+fn choosePartitionCount(totalBytes: usize, targetPartitionBytes: usize) -> usize {
+    if totalBytes <= targetPartitionBytes {
+        return 1;
+    }
+
+    let requiredPartitions = totalBytes.div_ceil(targetPartitionBytes).next_power_of_two();
+    requiredPartitions.clamp(4, 64)
 }
 
 fn formatValue(value: &Data) -> String {
