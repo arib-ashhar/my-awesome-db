@@ -311,103 +311,178 @@ impl<DR: Read, DW: Write, MR: Read, MW: Write> DatabaseEngine<DR, DW, MR, MW> {
         predicates: &[Predicate],
         requiredColumns: &[String],
     ) -> Result<Relation> {
-        let leftOutputColumns = self.getOutputColumns(crossData.left.as_ref())?;
-        let rightOutputColumns = self.getOutputColumns(crossData.right.as_ref())?;
+        let mut operandNodes = Vec::new();
+        flattenCrossOperands(crossData.left.as_ref(), &mut operandNodes);
+        flattenCrossOperands(crossData.right.as_ref(), &mut operandNodes);
 
-        let mut leftRequiredColumns = Vec::new();
-        let mut rightRequiredColumns = Vec::new();
-        let mut leftPredicates = Vec::new();
-        let mut rightPredicates = Vec::new();
-        let mut crossPredicates = Vec::new();
-        let mut joinPredicates = Vec::new();
+        let operandOutputColumns = operandNodes
+            .iter()
+            .map(|queryOp| self.getOutputColumns(queryOp))
+            .collect::<Result<Vec<_>>>()?;
+        let mut operandRequiredColumns = vec![Vec::new(); operandNodes.len()];
+        let mut operandPredicates = vec![Vec::new(); operandNodes.len()];
+        let mut remainingPredicates = Vec::new();
 
         for columnName in requiredColumns {
-            if leftOutputColumns.contains(columnName) {
-                pushUnique(&mut leftRequiredColumns, columnName);
-            }
-            if rightOutputColumns.contains(columnName) {
-                pushUnique(&mut rightRequiredColumns, columnName);
+            for (operandIndex, outputColumns) in operandOutputColumns.iter().enumerate() {
+                if outputColumns.contains(columnName) {
+                    pushUnique(&mut operandRequiredColumns[operandIndex], columnName);
+                }
             }
         }
 
         for predicate in predicates {
-            let predicateSide = classifyPredicate(predicate, &leftOutputColumns, &rightOutputColumns)?;
-            match predicateSide {
-                PredicateSide::Left => {
-                    leftPredicates.push(predicate.clone());
-                    pushUnique(&mut leftRequiredColumns, &predicate.column_name);
-                    if let ComparisionValue::Column(columnName) = &predicate.value {
-                        pushUnique(&mut leftRequiredColumns, columnName);
-                    }
+            let operandIndexes = referencedOperandIndexes(predicate, &operandOutputColumns)?;
+            for operandIndex in &operandIndexes {
+                pushUnique(&mut operandRequiredColumns[*operandIndex], &predicate.column_name);
+                if let ComparisionValue::Column(columnName) = &predicate.value {
+                    pushUnique(&mut operandRequiredColumns[*operandIndex], columnName);
                 }
-                PredicateSide::Right => {
-                    rightPredicates.push(predicate.clone());
-                    pushUnique(&mut rightRequiredColumns, &predicate.column_name);
-                    if let ComparisionValue::Column(columnName) = &predicate.value {
-                        pushUnique(&mut rightRequiredColumns, columnName);
-                    }
-                }
-                PredicateSide::Cross => {
-                    crossPredicates.push(predicate.clone());
-                    if leftOutputColumns.contains(&predicate.column_name) {
-                        pushUnique(&mut leftRequiredColumns, &predicate.column_name);
-                    }
-                    if rightOutputColumns.contains(&predicate.column_name) {
-                        pushUnique(&mut rightRequiredColumns, &predicate.column_name);
-                    }
-                    if let ComparisionValue::Column(columnName) = &predicate.value {
-                        if leftOutputColumns.contains(columnName) {
-                            pushUnique(&mut leftRequiredColumns, columnName);
-                        }
-                        if rightOutputColumns.contains(columnName) {
-                            pushUnique(&mut rightRequiredColumns, columnName);
-                        }
-                    }
-                    if predicate.operator == ComparisionOperator::EQ {
-                        if let ComparisionValue::Column(columnName) = &predicate.value {
-                            joinPredicates.push((predicate.column_name.clone(), columnName.clone()));
-                        }
-                    }
-                }
+            }
+
+            if operandIndexes.len() == 1 {
+                operandPredicates[operandIndexes[0]].push(predicate.clone());
+            } else {
+                remainingPredicates.push(predicate.clone());
             }
         }
 
-        let mut leftRelation = self.executeNode(crossData.left.as_ref(), &leftRequiredColumns)?;
-        let mut rightRelation = self.executeNode(crossData.right.as_ref(), &rightRequiredColumns)?;
-
-        if !leftPredicates.is_empty() {
-            leftRelation = self.filterRelation(&leftRelation, &leftPredicates)?;
+        let mut operands = Vec::new();
+        for operandIndex in 0..operandNodes.len() {
+            let mut relation =
+                self.executeNode(operandNodes[operandIndex], &operandRequiredColumns[operandIndex])?;
+            if !operandPredicates[operandIndex].is_empty() {
+                relation = self.filterRelation(&relation, &operandPredicates[operandIndex])?;
+            }
+            operands.push(JoinOperand {
+                relation,
+                outputColumns: operandOutputColumns[operandIndex].clone(),
+            });
         }
-        if !rightPredicates.is_empty() {
-            rightRelation = self.filterRelation(&rightRelation, &rightPredicates)?;
-        }
 
-        let combinedSchema = combineSchemas(&leftRelation.schema, &rightRelation.schema);
-        let outputSchema = combinedSchema.projectToRequired(requiredColumns)?;
-        let outputIndexes = combinedSchema.indexesForRequired(requiredColumns)?;
+        let startOperandIndex = operands
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, operand)| relationRowCount(&operand.relation))
+            .map(|(operandIndex, _)| operandIndex)
+            .unwrap_or(0);
+        let mut currentOperand = operands.remove(startOperandIndex);
 
-        if !joinPredicates.is_empty() {
-            let leftKeyIndexes = resolveJoinIndexes(&leftRelation.schema, &rightRelation.schema, &joinPredicates, true)?;
-            let rightKeyIndexes = resolveJoinIndexes(&leftRelation.schema, &rightRelation.schema, &joinPredicates, false)?;
-            return self.executePartitionedJoin(
-                &leftRelation,
-                &rightRelation,
-                &leftKeyIndexes,
-                &rightKeyIndexes,
-                &crossPredicates,
-                &combinedSchema,
-                &outputSchema,
-                &outputIndexes,
+        while !operands.is_empty() {
+            let nextOperandIndex = chooseNextJoinOperand(
+                &currentOperand.outputColumns,
+                &remainingPredicates,
+                &operands,
             );
+            let nextOperand = operands.remove(nextOperandIndex);
+            let combinedSchema =
+                combineSchemas(&currentOperand.relation.schema, &nextOperand.relation.schema);
+            let combinedColumns = combinedSchema
+                .columns
+                .iter()
+                .map(|columnMeta| columnMeta.columnName.clone())
+                .collect::<Vec<_>>();
+            let executablePredicates = remainingPredicates
+                .iter()
+                .filter(|predicate| predicateColumnsAvailable(predicate, &combinedColumns))
+                .cloned()
+                .collect::<Vec<_>>();
+            remainingPredicates.retain(|predicate| !predicateColumnsAvailable(predicate, &combinedColumns));
+
+            let joinPredicates = executablePredicates
+                .iter()
+                .filter_map(|predicate| {
+                    if predicate.operator != ComparisionOperator::EQ {
+                        return None;
+                    }
+
+                    let ComparisionValue::Column(columnName) = &predicate.value else {
+                        return None;
+                    };
+                    let leftHasColumn = currentOperand.outputColumns.contains(&predicate.column_name);
+                    let rightHasColumn = nextOperand.outputColumns.contains(&predicate.column_name);
+                    let leftHasValue = currentOperand.outputColumns.contains(columnName);
+                    let rightHasValue = nextOperand.outputColumns.contains(columnName);
+
+                    if leftHasColumn && rightHasValue {
+                        Some((predicate.column_name.clone(), columnName.clone()))
+                    } else if rightHasColumn && leftHasValue {
+                        Some((columnName.clone(), predicate.column_name.clone()))
+                    } else {
+                        None
+                    }
+                })
+                .collect::<Vec<_>>();
+
+            let joinedRelation = if !joinPredicates.is_empty() {
+                let leftKeyIndexes = resolveJoinIndexes(
+                    &currentOperand.relation.schema,
+                    &nextOperand.relation.schema,
+                    &joinPredicates,
+                    true,
+                )?;
+                let rightKeyIndexes = resolveJoinIndexes(
+                    &currentOperand.relation.schema,
+                    &nextOperand.relation.schema,
+                    &joinPredicates,
+                    false,
+                )?;
+                let outputSchema = combinedSchema.clone();
+                let outputIndexes = (0..combinedSchema.columns.len()).collect::<Vec<_>>();
+                self.executePartitionedJoin(
+                    &currentOperand.relation,
+                    &nextOperand.relation,
+                    &leftKeyIndexes,
+                    &rightKeyIndexes,
+                    &executablePredicates,
+                    &combinedSchema,
+                    &outputSchema,
+                    &outputIndexes,
+                )?
+            } else {
+                let outputSchema = combinedSchema.clone();
+                let outputIndexes = (0..combinedSchema.columns.len()).collect::<Vec<_>>();
+                self.executeNestedLoopProduct(
+                    &currentOperand.relation,
+                    &nextOperand.relation,
+                    &combinedSchema,
+                    &executablePredicates,
+                    &outputSchema,
+                    &outputIndexes,
+                )?
+            };
+
+            currentOperand = JoinOperand {
+                relation: joinedRelation,
+                outputColumns: combinedColumns,
+            };
         }
 
-        self.executeNestedLoopProduct(
-            &leftRelation,
-            &rightRelation,
-            &combinedSchema,
-            &crossPredicates,
-            &outputSchema,
-            &outputIndexes,
+        if !remainingPredicates.is_empty() {
+            currentOperand.relation = self.filterRelation(&currentOperand.relation, &remainingPredicates)?;
+        }
+
+        self.projectRelation(&currentOperand.relation, requiredColumns)
+    }
+
+    fn projectRelation(&mut self, relation: &Relation, requiredColumns: &[String]) -> Result<Relation> {
+        let outputSchema = relation.schema.projectToRequired(requiredColumns)?;
+        let outputIndexes = relation.schema.indexesForRequired(requiredColumns)?;
+        let mut relationWriter = RelationWriter::new(outputSchema.clone(), self.spillThresholdBytes);
+        let mut rowCursor = RowCursor::new(relation);
+        while let Some(row) = rowCursor.nextRow(&mut self.diskClient)? {
+            relationWriter.pushRow(
+                projectRow(&row, &outputIndexes),
+                &mut self.diskClient,
+                &mut self.freeScratchBlockIds,
+                &mut self.nextScratchBlockId,
+            )?;
+        }
+
+        relationWriter.finish(
+            &mut self.diskClient,
+            &mut self.freeScratchBlockIds,
+            &mut self.nextScratchBlockId,
         )
     }
 
@@ -896,9 +971,9 @@ impl<DR: Read, DW: Write, MR: Read, MW: Write> DatabaseEngine<DR, DW, MR, MW> {
             }
         } else {
             let rightRows = self.materializeRelationRows(rightRelation)?;
-            for rightRow in &rightRows {
-                let mut leftCursor = RowCursor::new(leftRelation);
-                while let Some(leftRow) = leftCursor.nextRow(&mut self.diskClient)? {
+            let mut leftCursor = RowCursor::new(leftRelation);
+            while let Some(leftRow) = leftCursor.nextRow(&mut self.diskClient)? {
+                for rightRow in &rightRows {
                     let joinedRow = combineRows(&leftRow, rightRow);
                     if evaluatePredicates(combinedSchema, &joinedRow, predicates)? {
                         relationWriter.pushRow(
@@ -1668,11 +1743,111 @@ impl Hash for HashableData {
     }
 }
 
+struct JoinOperand {
+    relation: Relation,
+    outputColumns: Vec<String>,
+}
+
 #[derive(Clone)]
 enum PredicateSide {
     Left,
     Right,
     Cross,
+}
+
+fn flattenCrossOperands<'a>(queryOp: &'a QueryOp, operands: &mut Vec<&'a QueryOp>) {
+    match queryOp {
+        QueryOp::Cross(crossData) => {
+            flattenCrossOperands(crossData.left.as_ref(), operands);
+            flattenCrossOperands(crossData.right.as_ref(), operands);
+        }
+        _ => operands.push(queryOp),
+    }
+}
+
+fn referencedOperandIndexes(
+    predicate: &Predicate,
+    operandOutputColumns: &[Vec<String>],
+) -> Result<Vec<usize>> {
+    let mut operandIndexes = Vec::new();
+    let mut addOperandIndex = |columnName: &str| -> Result<()> {
+        let operandIndex = operandOutputColumns
+            .iter()
+            .enumerate()
+            .find_map(|(operandIndex, outputColumns)| {
+                if outputColumns.contains(&columnName.to_string()) {
+                    Some(operandIndex)
+                } else {
+                    None
+                }
+            })
+            .ok_or_else(|| anyhow!("Unknown predicate column {}", columnName))?;
+        if !operandIndexes.contains(&operandIndex) {
+            operandIndexes.push(operandIndex);
+        }
+        Ok(())
+    };
+
+    addOperandIndex(&predicate.column_name)?;
+    if let ComparisionValue::Column(columnName) = &predicate.value {
+        addOperandIndex(columnName)?;
+    }
+    Ok(operandIndexes)
+}
+
+fn predicateColumnsAvailable(predicate: &Predicate, availableColumns: &[String]) -> bool {
+    if !availableColumns.contains(&predicate.column_name) {
+        return false;
+    }
+
+    match &predicate.value {
+        ComparisionValue::Column(columnName) => availableColumns.contains(columnName),
+        _ => true,
+    }
+}
+
+fn chooseNextJoinOperand(
+    currentColumns: &[String],
+    remainingPredicates: &[Predicate],
+    operands: &[JoinOperand],
+) -> usize {
+    operands
+        .iter()
+        .enumerate()
+        .max_by(|(_, leftOperand), (_, rightOperand)| {
+            let leftJoinCount = countJoinPredicates(currentColumns, &leftOperand.outputColumns, remainingPredicates);
+            let rightJoinCount =
+                countJoinPredicates(currentColumns, &rightOperand.outputColumns, remainingPredicates);
+            leftJoinCount
+                .cmp(&rightJoinCount)
+                .then_with(|| relationRowCount(&rightOperand.relation).cmp(&relationRowCount(&leftOperand.relation)))
+        })
+        .map(|(operandIndex, _)| operandIndex)
+        .unwrap_or(0)
+}
+
+fn countJoinPredicates(
+    leftColumns: &[String],
+    rightColumns: &[String],
+    predicates: &[Predicate],
+) -> usize {
+    predicates
+        .iter()
+        .filter(|predicate| {
+            if predicate.operator != ComparisionOperator::EQ {
+                return false;
+            }
+
+            let ComparisionValue::Column(columnName) = &predicate.value else {
+                return false;
+            };
+            let leftHasColumn = leftColumns.contains(&predicate.column_name);
+            let rightHasColumn = rightColumns.contains(&predicate.column_name);
+            let leftHasValue = leftColumns.contains(columnName);
+            let rightHasValue = rightColumns.contains(columnName);
+            (leftHasColumn && rightHasValue) || (rightHasColumn && leftHasValue)
+        })
+        .count()
 }
 
 fn classifyPredicate(
@@ -1792,9 +1967,46 @@ fn evaluatePredicate(schema: &RelationSchema, row: &Row, predicate: &Predicate) 
 }
 
 fn compareData(leftValue: &Data, rightValue: &Data) -> Ordering {
-    leftValue
-        .partial_cmp(rightValue)
-        .unwrap_or(Ordering::Equal)
+    match (leftValue, rightValue) {
+        (Data::Int32(leftNumber), Data::Int32(rightNumber)) => leftNumber.cmp(rightNumber),
+        (Data::Int64(leftNumber), Data::Int64(rightNumber)) => leftNumber.cmp(rightNumber),
+        (Data::Float32(leftNumber), Data::Float32(rightNumber)) => {
+            leftNumber.partial_cmp(rightNumber).unwrap_or(Ordering::Equal)
+        }
+        (Data::Float64(leftNumber), Data::Float64(rightNumber)) => {
+            leftNumber.partial_cmp(rightNumber).unwrap_or(Ordering::Equal)
+        }
+        (Data::String(leftText), Data::String(rightText)) => leftText.cmp(rightText),
+        _ => compareMixedData(leftValue, rightValue),
+    }
+}
+
+fn compareMixedData(leftValue: &Data, rightValue: &Data) -> Ordering {
+    if let (Some(leftNumber), Some(rightNumber)) = (asNumericValue(leftValue), asNumericValue(rightValue)) {
+        return leftNumber.partial_cmp(&rightNumber).unwrap_or(Ordering::Equal);
+    }
+
+    dataTypeRank(leftValue).cmp(&dataTypeRank(rightValue))
+}
+
+fn asNumericValue(value: &Data) -> Option<f64> {
+    match value {
+        Data::Int32(number) => Some(f64::from(*number)),
+        Data::Int64(number) => Some(*number as f64),
+        Data::Float32(number) => Some(f64::from(*number)),
+        Data::Float64(number) => Some(*number),
+        Data::String(_) => None,
+    }
+}
+
+fn dataTypeRank(value: &Data) -> u8 {
+    match value {
+        Data::Int32(_) => 0,
+        Data::Int64(_) => 1,
+        Data::Float32(_) => 2,
+        Data::Float64(_) => 3,
+        Data::String(_) => 4,
+    }
 }
 
 fn decodeBlockRows(
@@ -1922,10 +2134,18 @@ fn formatValue(value: &Data) -> String {
     match value {
         Data::Int32(number) => number.to_string(),
         Data::Int64(number) => number.to_string(),
-        Data::Float32(number) => number.to_string(),
-        Data::Float64(number) => number.to_string(),
+        Data::Float32(number) => formatFloat(f64::from(*number)),
+        Data::Float64(number) => formatFloat(*number),
         Data::String(text) => text.clone(),
     }
+}
+
+fn formatFloat(number: f64) -> String {
+    let mut text = number.to_string();
+    if !text.contains('.') && !text.contains('e') && !text.contains('E') {
+        text.push_str(".0");
+    }
+    text
 }
 
 fn computeSpillThreshold(memoryLimitBytes: usize) -> usize {
