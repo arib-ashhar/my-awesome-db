@@ -107,7 +107,6 @@ impl<DR: Read, DW: Write, MR: Read, MW: Write> DatabaseEngine<DR, DW, MR, MW> {
                 }
 
                 let childRelation = self.executeNode(projectData.underlying.as_ref(), &childRequiredColumns)?;
-                let childRows = self.materializeRelationRows(&childRelation)?;
                 let sourceIndexes = projectionPairs
                     .iter()
                     .map(|(fromColumn, _)| childRelation.schema.indexOf(fromColumn))
@@ -123,15 +122,18 @@ impl<DR: Read, DW: Write, MR: Read, MW: Write> DatabaseEngine<DR, DW, MR, MW> {
                     });
                 }
 
-                let outputRows = childRows
-                    .iter()
-                    .map(|row| projectRow(row, &sourceIndexes))
-                    .collect::<Vec<_>>();
+                let outputSchema = RelationSchema::fromColumns(outputColumns);
+                let mut relationWriter = RelationWriter::new(outputSchema.clone(), self.spillThresholdBytes);
+                let mut rowCursor = RowCursor::new(&childRelation);
+                while let Some(row) = rowCursor.nextRow(&mut self.diskClient)? {
+                    relationWriter.pushRow(
+                        projectRow(&row, &sourceIndexes),
+                        &mut self.diskClient,
+                        &mut self.nextScratchBlockId,
+                    )?;
+                }
 
-                self.maybeSpillRelation(Relation::fromMemory(
-                    RelationSchema::fromColumns(outputColumns),
-                    outputRows,
-                ))
+                relationWriter.finish(&mut self.diskClient, &mut self.nextScratchBlockId)
             }
             QueryOp::Sort(sortData) => {
                 let mut childRequiredColumns = requiredColumns.to_vec();
@@ -244,18 +246,21 @@ impl<DR: Read, DW: Write, MR: Read, MW: Write> DatabaseEngine<DR, DW, MR, MW> {
         }
 
         let childRelation = self.executeNode(filterData.underlying.as_ref(), &childRequiredColumns)?;
-        let childRows = self.materializeRelationRows(&childRelation)?;
         let outputSchema = childRelation.schema.projectToRequired(requiredColumns)?;
         let outputIndexes = childRelation.schema.indexesForRequired(requiredColumns)?;
-        let mut outputRows = Vec::new();
-
-        for row in childRows {
+        let mut relationWriter = RelationWriter::new(outputSchema.clone(), self.spillThresholdBytes);
+        let mut rowCursor = RowCursor::new(&childRelation);
+        while let Some(row) = rowCursor.nextRow(&mut self.diskClient)? {
             if evaluatePredicates(&childRelation.schema, &row, &filterData.predicates)? {
-                outputRows.push(projectRow(&row, &outputIndexes));
+                relationWriter.pushRow(
+                    projectRow(&row, &outputIndexes),
+                    &mut self.diskClient,
+                    &mut self.nextScratchBlockId,
+                )?;
             }
         }
 
-        self.maybeSpillRelation(Relation::fromMemory(outputSchema, outputRows))
+        relationWriter.finish(&mut self.diskClient, &mut self.nextScratchBlockId)
     }
 
     fn executeCross(&mut self, crossData: &CrossData, requiredColumns: &[String]) -> Result<Relation> {
@@ -276,21 +281,25 @@ impl<DR: Read, DW: Write, MR: Read, MW: Write> DatabaseEngine<DR, DW, MR, MW> {
         let leftRelation = self.executeNode(crossData.left.as_ref(), &leftRequiredColumns)?;
         let rightRelation = self.executeNode(crossData.right.as_ref(), &rightRequiredColumns)?;
         let leftRows = self.materializeRelationRows(&leftRelation)?;
-        let rightRows = self.materializeRelationRows(&rightRelation)?;
 
         let combinedSchema = combineSchemas(&leftRelation.schema, &rightRelation.schema);
         let outputSchema = combinedSchema.projectToRequired(requiredColumns)?;
         let outputIndexes = combinedSchema.indexesForRequired(requiredColumns)?;
-        let mut outputRows = Vec::new();
+        let mut relationWriter = RelationWriter::new(outputSchema.clone(), self.spillThresholdBytes);
 
         for leftRow in &leftRows {
-            for rightRow in &rightRows {
-                let joinedRow = combineRows(leftRow, rightRow);
-                outputRows.push(projectRow(&joinedRow, &outputIndexes));
+            let mut rightCursor = RowCursor::new(&rightRelation);
+            while let Some(rightRow) = rightCursor.nextRow(&mut self.diskClient)? {
+                let joinedRow = combineRows(leftRow, &rightRow);
+                relationWriter.pushRow(
+                    projectRow(&joinedRow, &outputIndexes),
+                    &mut self.diskClient,
+                    &mut self.nextScratchBlockId,
+                )?;
             }
         }
 
-        self.maybeSpillRelation(Relation::fromMemory(outputSchema, outputRows))
+        relationWriter.finish(&mut self.diskClient, &mut self.nextScratchBlockId)
     }
 
     fn executeFilterOverCross(
@@ -370,70 +379,42 @@ impl<DR: Read, DW: Write, MR: Read, MW: Write> DatabaseEngine<DR, DW, MR, MW> {
             rightRelation = filterMaterializedRelation(self.materializeRelationRows(&rightRelation)?, rightRelation.schema.clone(), &rightPredicates)?;
         }
 
-        let leftRows = self.materializeRelationRows(&leftRelation)?;
-        let rightRows = self.materializeRelationRows(&rightRelation)?;
         let combinedSchema = combineSchemas(&leftRelation.schema, &rightRelation.schema);
         let outputSchema = combinedSchema.projectToRequired(requiredColumns)?;
         let outputIndexes = combinedSchema.indexesForRequired(requiredColumns)?;
-        let mut outputRows = Vec::new();
 
         if !joinPredicates.is_empty() {
             let leftKeyIndexes = resolveJoinIndexes(&leftRelation.schema, &rightRelation.schema, &joinPredicates, true)?;
             let rightKeyIndexes = resolveJoinIndexes(&leftRelation.schema, &rightRelation.schema, &joinPredicates, false)?;
+            return self.executePartitionedJoin(
+                &leftRelation,
+                &rightRelation,
+                &leftKeyIndexes,
+                &rightKeyIndexes,
+                &crossPredicates,
+                &combinedSchema,
+                &outputSchema,
+                &outputIndexes,
+            );
+        }
 
-            if leftRows.len() <= rightRows.len() {
-                let mut leftHashMap = HashMap::<RowKey, Vec<Row>>::new();
-                for leftRow in &leftRows {
-                    leftHashMap
-                        .entry(RowKey::fromRow(leftRow, &leftKeyIndexes))
-                        .or_default()
-                        .push(leftRow.clone());
-                }
-
-                for rightRow in &rightRows {
-                    let rowKey = RowKey::fromRow(rightRow, &rightKeyIndexes);
-                    if let Some(leftRowsForKey) = leftHashMap.get(&rowKey) {
-                        for leftRow in leftRowsForKey {
-                            let joinedRow = combineRows(leftRow, rightRow);
-                            if evaluatePredicates(&combinedSchema, &joinedRow, &crossPredicates)? {
-                                outputRows.push(projectRow(&joinedRow, &outputIndexes));
-                            }
-                        }
-                    }
-                }
-            } else {
-                let mut rightHashMap = HashMap::<RowKey, Vec<Row>>::new();
-                for rightRow in &rightRows {
-                    rightHashMap
-                        .entry(RowKey::fromRow(rightRow, &rightKeyIndexes))
-                        .or_default()
-                        .push(rightRow.clone());
-                }
-
-                for leftRow in &leftRows {
-                    let rowKey = RowKey::fromRow(leftRow, &leftKeyIndexes);
-                    if let Some(rightRowsForKey) = rightHashMap.get(&rowKey) {
-                        for rightRow in rightRowsForKey {
-                            let joinedRow = combineRows(leftRow, rightRow);
-                            if evaluatePredicates(&combinedSchema, &joinedRow, &crossPredicates)? {
-                                outputRows.push(projectRow(&joinedRow, &outputIndexes));
-                            }
-                        }
-                    }
-                }
-            }
-        } else {
-            for leftRow in &leftRows {
-                for rightRow in &rightRows {
-                    let joinedRow = combineRows(leftRow, rightRow);
-                    if evaluatePredicates(&combinedSchema, &joinedRow, &crossPredicates)? {
-                        outputRows.push(projectRow(&joinedRow, &outputIndexes));
-                    }
+        let leftRows = self.materializeRelationRows(&leftRelation)?;
+        let mut relationWriter = RelationWriter::new(outputSchema.clone(), self.spillThresholdBytes);
+        for leftRow in &leftRows {
+            let mut rightCursor = RowCursor::new(&rightRelation);
+            while let Some(rightRow) = rightCursor.nextRow(&mut self.diskClient)? {
+                let joinedRow = combineRows(leftRow, &rightRow);
+                if evaluatePredicates(&combinedSchema, &joinedRow, &crossPredicates)? {
+                    relationWriter.pushRow(
+                        projectRow(&joinedRow, &outputIndexes),
+                        &mut self.diskClient,
+                        &mut self.nextScratchBlockId,
+                    )?;
                 }
             }
         }
 
-        self.maybeSpillRelation(Relation::fromMemory(outputSchema, outputRows))
+        relationWriter.finish(&mut self.diskClient, &mut self.nextScratchBlockId)
     }
 
     fn canSkipSort(&self, schema: &RelationSchema, sortSpecs: &[SortSpec]) -> bool {
@@ -633,17 +614,17 @@ impl<DR: Read, DW: Write, MR: Read, MW: Write> DatabaseEngine<DR, DW, MR, MW> {
         sortSpecs: &[SortSpec],
         runRelations: &[Relation],
     ) -> Result<Relation> {
-        let mut rowIters = Vec::new();
+        let mut rowCursors = Vec::new();
         for relation in runRelations {
-            rowIters.push(self.materializeRelationRows(relation)?.into_iter());
+            rowCursors.push(RowCursor::new(relation));
         }
         let mut currentRows = Vec::new();
 
-        for rowIter in &mut rowIters {
-            currentRows.push(rowIter.next());
+        for rowCursor in &mut rowCursors {
+            currentRows.push(rowCursor.nextRow(&mut self.diskClient)?);
         }
 
-        let mut mergedRows = Vec::new();
+        let mut relationWriter = RelationWriter::new(outputSchema.clone(), self.spillThresholdBytes);
         loop {
             let mut bestIndex: Option<usize> = None;
             for (runIndex, row) in currentRows.iter().enumerate() {
@@ -663,11 +644,147 @@ impl<DR: Read, DW: Write, MR: Read, MW: Write> DatabaseEngine<DR, DW, MR, MW> {
                 break;
             };
 
-            mergedRows.push(currentRows[bestIndex].take().unwrap());
-            currentRows[bestIndex] = rowIters[bestIndex].next();
+            relationWriter.pushRow(
+                currentRows[bestIndex].take().unwrap(),
+                &mut self.diskClient,
+                &mut self.nextScratchBlockId,
+            )?;
+            currentRows[bestIndex] = rowCursors[bestIndex].nextRow(&mut self.diskClient)?;
         }
 
-        self.maybeSpillRelation(Relation::fromMemory(outputSchema, mergedRows))
+        relationWriter.finish(&mut self.diskClient, &mut self.nextScratchBlockId)
+    }
+
+    fn executePartitionedJoin(
+        &mut self,
+        leftRelation: &Relation,
+        rightRelation: &Relation,
+        leftKeyIndexes: &[usize],
+        rightKeyIndexes: &[usize],
+        residualPredicates: &[Predicate],
+        combinedSchema: &RelationSchema,
+        outputSchema: &RelationSchema,
+        outputIndexes: &[usize],
+    ) -> Result<Relation> {
+        let partitionCount = 16usize;
+        let leftPartitions = self.partitionRelation(leftRelation, leftKeyIndexes, partitionCount)?;
+        let rightPartitions = self.partitionRelation(rightRelation, rightKeyIndexes, partitionCount)?;
+        let mut relationWriter = RelationWriter::new(outputSchema.clone(), self.spillThresholdBytes);
+
+        for partitionIndex in 0..partitionCount {
+            let leftRows = self.readRowsFromScratch(&leftRelation.schema, &leftPartitions[partitionIndex])?;
+            let rightRows = self.readRowsFromScratch(&rightRelation.schema, &rightPartitions[partitionIndex])?;
+
+            if leftRows.len() <= rightRows.len() {
+                let mut leftHashMap = HashMap::<RowKey, Vec<Row>>::new();
+                for leftRow in &leftRows {
+                    leftHashMap
+                        .entry(RowKey::fromRow(leftRow, leftKeyIndexes))
+                        .or_default()
+                        .push(leftRow.clone());
+                }
+
+                for rightRow in &rightRows {
+                    let rowKey = RowKey::fromRow(rightRow, rightKeyIndexes);
+                    if let Some(leftRowsForKey) = leftHashMap.get(&rowKey) {
+                        for leftRow in leftRowsForKey {
+                            let joinedRow = combineRows(leftRow, rightRow);
+                            if evaluatePredicates(combinedSchema, &joinedRow, residualPredicates)? {
+                                relationWriter.pushRow(
+                                    projectRow(&joinedRow, outputIndexes),
+                                    &mut self.diskClient,
+                                    &mut self.nextScratchBlockId,
+                                )?;
+                            }
+                        }
+                    }
+                }
+            } else {
+                let mut rightHashMap = HashMap::<RowKey, Vec<Row>>::new();
+                for rightRow in &rightRows {
+                    rightHashMap
+                        .entry(RowKey::fromRow(rightRow, rightKeyIndexes))
+                        .or_default()
+                        .push(rightRow.clone());
+                }
+
+                for leftRow in &leftRows {
+                    let rowKey = RowKey::fromRow(leftRow, leftKeyIndexes);
+                    if let Some(rightRowsForKey) = rightHashMap.get(&rowKey) {
+                        for rightRow in rightRowsForKey {
+                            let joinedRow = combineRows(leftRow, rightRow);
+                            if evaluatePredicates(combinedSchema, &joinedRow, residualPredicates)? {
+                                relationWriter.pushRow(
+                                    projectRow(&joinedRow, outputIndexes),
+                                    &mut self.diskClient,
+                                    &mut self.nextScratchBlockId,
+                                )?;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        relationWriter.finish(&mut self.diskClient, &mut self.nextScratchBlockId)
+    }
+
+    fn partitionRelation(
+        &mut self,
+        relation: &Relation,
+        keyIndexes: &[usize],
+        partitionCount: usize,
+    ) -> Result<Vec<ScratchRelation>> {
+        let mut partitionWriters = (0..partitionCount)
+            .map(|_| ScratchRelationWriter::new(self.diskClient.blockSize as usize))
+            .collect::<Vec<_>>();
+
+        match &relation.storage {
+            RelationStorage::Memory(rows) => {
+                for row in rows {
+                    let partitionIndex = partitionIndexForRow(row, keyIndexes, partitionCount);
+                    partitionWriters[partitionIndex].pushRow(
+                        row,
+                        &mut self.diskClient,
+                        &mut self.nextScratchBlockId,
+                    )?;
+                }
+            }
+            RelationStorage::Scratch(scratchRelation) => {
+                for blockId in &scratchRelation.blockIds {
+                    let blockBytes = self.diskClient.getBlock(*blockId)?;
+                    let rowCount = u16::from_le_bytes([
+                        blockBytes[blockBytes.len() - 2],
+                        blockBytes[blockBytes.len() - 1],
+                    ]);
+                    let mut currentOffset = 0usize;
+
+                    for _ in 0..rowCount {
+                        let mut values = Vec::with_capacity(relation.schema.columns.len());
+                        for columnMeta in &relation.schema.columns {
+                            let (value, nextOffset) =
+                                decodeValue(&blockBytes, currentOffset, &columnMeta.dataType)?;
+                            values.push(value);
+                            currentOffset = nextOffset;
+                        }
+
+                        let row = Row { values };
+                        let partitionIndex = partitionIndexForRow(&row, keyIndexes, partitionCount);
+                        partitionWriters[partitionIndex].pushRow(
+                            &row,
+                            &mut self.diskClient,
+                            &mut self.nextScratchBlockId,
+                        )?;
+                    }
+                }
+            }
+        }
+
+        let mut partitions = Vec::new();
+        for partitionWriter in &mut partitionWriters {
+            partitions.push(partitionWriter.finish(&mut self.diskClient, &mut self.nextScratchBlockId)?);
+        }
+        Ok(partitions)
     }
 
     fn maybeSpillRelation(&mut self, relation: Relation) -> Result<Relation> {
@@ -1019,6 +1136,240 @@ struct ScratchRelation {
     _columnCount: usize,
 }
 
+struct ScratchRelationWriter {
+    blockSize: usize,
+    currentBlock: Vec<u8>,
+    currentOffset: usize,
+    currentRowCount: u16,
+    blockIds: Vec<u64>,
+    totalRows: u64,
+}
+
+impl ScratchRelationWriter {
+    fn new(blockSize: usize) -> Self {
+        Self {
+            blockSize,
+            currentBlock: vec![0u8; blockSize],
+            currentOffset: 0,
+            currentRowCount: 0,
+            blockIds: Vec::new(),
+            totalRows: 0,
+        }
+    }
+
+    fn pushRow<DR: Read, DW: Write>(
+        &mut self,
+        row: &Row,
+        diskClient: &mut DiskClient<DR, DW>,
+        nextScratchBlockId: &mut u64,
+    ) -> Result<()> {
+        let rowBytes = encodeRow(row)?;
+        let payloadCapacity = self.blockSize - 2;
+        if rowBytes.len() > payloadCapacity {
+            bail!("Row larger than block payload");
+        }
+
+        if self.currentOffset + rowBytes.len() > payloadCapacity {
+            self.flushToDisk(diskClient, nextScratchBlockId)?;
+        }
+
+        self.currentBlock[self.currentOffset..self.currentOffset + rowBytes.len()]
+            .copy_from_slice(&rowBytes);
+        self.currentOffset += rowBytes.len();
+        self.currentRowCount += 1;
+        self.totalRows += 1;
+        Ok(())
+    }
+
+    fn flushCurrentBlockBytes(&mut self) -> Result<()> {
+        if self.currentRowCount == 0 {
+            return Ok(());
+        }
+
+        let payloadCapacity = self.blockSize - 2;
+        self.currentBlock[payloadCapacity..self.blockSize]
+            .copy_from_slice(&self.currentRowCount.to_le_bytes());
+        Ok(())
+    }
+
+    fn flushToDisk<DR: Read, DW: Write>(
+        &mut self,
+        diskClient: &mut DiskClient<DR, DW>,
+        nextScratchBlockId: &mut u64,
+    ) -> Result<()> {
+        if self.currentRowCount == 0 {
+            return Ok(());
+        }
+
+        self.flushCurrentBlockBytes()?;
+        let blockId = *nextScratchBlockId;
+        diskClient.putBlock(blockId, &self.currentBlock)?;
+        self.blockIds.push(blockId);
+        *nextScratchBlockId += 1;
+
+        self.currentBlock.fill(0);
+        self.currentOffset = 0;
+        self.currentRowCount = 0;
+        Ok(())
+    }
+
+    fn finish<DR: Read, DW: Write>(
+        &mut self,
+        diskClient: &mut DiskClient<DR, DW>,
+        nextScratchBlockId: &mut u64,
+    ) -> Result<ScratchRelation> {
+        self.flushToDisk(diskClient, nextScratchBlockId)?;
+
+        Ok(ScratchRelation {
+            blockIds: self.blockIds.clone(),
+            rowCount: self.totalRows,
+            _columnCount: 0,
+        })
+    }
+}
+
+struct RelationWriter {
+    schema: RelationSchema,
+    spillThresholdBytes: usize,
+    memoryRows: Vec<Row>,
+    memoryBytes: usize,
+    scratchWriter: Option<ScratchRelationWriter>,
+}
+
+impl RelationWriter {
+    fn new(schema: RelationSchema, spillThresholdBytes: usize) -> Self {
+        Self {
+            schema,
+            spillThresholdBytes,
+            memoryRows: Vec::new(),
+            memoryBytes: 0,
+            scratchWriter: None,
+        }
+    }
+
+    fn pushRow<DR: Read, DW: Write>(
+        &mut self,
+        row: Row,
+        diskClient: &mut DiskClient<DR, DW>,
+        nextScratchBlockId: &mut u64,
+    ) -> Result<()> {
+        if let Some(scratchWriter) = &mut self.scratchWriter {
+            return scratchWriter.pushRow(&row, diskClient, nextScratchBlockId);
+        }
+
+        let rowBytes = estimateRowBytes(&row);
+        if self.memoryBytes + rowBytes <= self.spillThresholdBytes {
+            self.memoryBytes += rowBytes;
+            self.memoryRows.push(row);
+            return Ok(());
+        }
+
+        let mut scratchWriter = ScratchRelationWriter::new(diskClient.blockSize as usize);
+        for memoryRow in &self.memoryRows {
+            scratchWriter.pushRow(memoryRow, diskClient, nextScratchBlockId)?;
+        }
+        scratchWriter.pushRow(&row, diskClient, nextScratchBlockId)?;
+        self.memoryRows.clear();
+        self.memoryBytes = 0;
+        self.scratchWriter = Some(scratchWriter);
+        Ok(())
+    }
+
+    fn finish<DR: Read, DW: Write>(
+        self,
+        diskClient: &mut DiskClient<DR, DW>,
+        nextScratchBlockId: &mut u64,
+    ) -> Result<Relation> {
+        if let Some(mut scratchWriter) = self.scratchWriter {
+            let scratchRelation = scratchWriter.finish(diskClient, nextScratchBlockId)?;
+            return Ok(Relation {
+                schema: self.schema,
+                storage: RelationStorage::Scratch(scratchRelation),
+            });
+        }
+
+        Ok(Relation::fromMemory(self.schema, self.memoryRows))
+    }
+}
+
+enum RowCursor {
+    Memory(std::vec::IntoIter<Row>),
+    Scratch(ScratchRowCursor),
+}
+
+impl RowCursor {
+    fn new(relation: &Relation) -> Self {
+        match &relation.storage {
+            RelationStorage::Memory(rows) => Self::Memory(rows.clone().into_iter()),
+            RelationStorage::Scratch(scratchRelation) => Self::Scratch(ScratchRowCursor::new(
+                relation.schema.clone(),
+                scratchRelation,
+            )),
+        }
+    }
+
+    fn nextRow<DR: Read, DW: Write>(
+        &mut self,
+        diskClient: &mut DiskClient<DR, DW>,
+    ) -> Result<Option<Row>> {
+        match self {
+            Self::Memory(rowIter) => Ok(rowIter.next()),
+            Self::Scratch(rowCursor) => rowCursor.nextRow(diskClient),
+        }
+    }
+}
+
+struct ScratchRowCursor {
+    schema: RelationSchema,
+    blockIds: Vec<u64>,
+    blockIndex: usize,
+    currentBlock: Vec<u8>,
+    currentOffset: usize,
+    rowsRemainingInBlock: u16,
+}
+
+impl ScratchRowCursor {
+    fn new(schema: RelationSchema, scratchRelation: &ScratchRelation) -> Self {
+        Self {
+            schema,
+            blockIds: scratchRelation.blockIds.clone(),
+            blockIndex: 0,
+            currentBlock: Vec::new(),
+            currentOffset: 0,
+            rowsRemainingInBlock: 0,
+        }
+    }
+
+    fn nextRow<DR: Read, DW: Write>(
+        &mut self,
+        diskClient: &mut DiskClient<DR, DW>,
+    ) -> Result<Option<Row>> {
+        if self.rowsRemainingInBlock == 0 {
+            if self.blockIndex >= self.blockIds.len() {
+                return Ok(None);
+            }
+
+            self.currentBlock = diskClient.getBlock(self.blockIds[self.blockIndex])?;
+            self.blockIndex += 1;
+            self.currentOffset = 0;
+            self.rowsRemainingInBlock = u16::from_le_bytes([
+                self.currentBlock[self.currentBlock.len() - 2],
+                self.currentBlock[self.currentBlock.len() - 1],
+            ]);
+        }
+
+        let mut values = Vec::with_capacity(self.schema.columns.len());
+        for columnMeta in &self.schema.columns {
+            let (value, nextOffset) =
+                decodeValue(&self.currentBlock, self.currentOffset, &columnMeta.dataType)?;
+            values.push(value);
+            self.currentOffset = nextOffset;
+        }
+        self.rowsRemainingInBlock -= 1;
+        Ok(Some(Row { values }))
+    }
+}
+
 #[derive(Clone)]
 struct Row {
     values: Vec<Data>,
@@ -1307,6 +1658,13 @@ fn pushUnique(values: &mut Vec<String>, value: &str) {
     if !values.iter().any(|existing| existing == value) {
         values.push(value.to_string());
     }
+}
+
+fn partitionIndexForRow(row: &Row, indexes: &[usize], partitionCount: usize) -> usize {
+    let rowKey = RowKey::fromRow(row, indexes);
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    rowKey.hash(&mut hasher);
+    (hasher.finish() as usize) % partitionCount
 }
 
 fn formatValue(value: &Data) -> String {
