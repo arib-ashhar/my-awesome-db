@@ -1,0 +1,301 @@
+{
+  "table_specs": [
+    {
+      "name": "TableB",
+      "file_id": "TableB",
+      "column_specs": [
+        {
+          "column_name": "bId",
+          "data_type": "Int64",
+          "stats": [
+            {
+              "RangeStat": {
+                "lower_bound": {
+                  "Int64": 1
+                },
+                "upper_bound": {
+                  "Int64": 3
+                }
+              }
+            },
+            {
+              "CardinalityStat": 3
+            },
+            {
+              "DensityStat": 1.0
+            },
+            {
+              "HistogramStat": {
+                "frequency_points": [
+                  [
+                    {
+                      "lower_bound": {
+                        "Int64": 1
+                      },
+                      "upper_bound": {
+                        "Int64": 1
+                      }
+                    },
+                    1
+                  ],
+                  [
+                    {
+                      "lower_bound": {
+                        "Int64": 2
+                      },
+                      "upper_bound": {
+                        "Int64": 2
+                      }
+                    },
+                    1
+                  ],
+                  [
+                    {
+                      "lower_bound": {
+                        "Int64": 3
+                      },
+                      "upper_bound": {
+                        "Int64": 3
+                      }
+                    },
+                    1
+                  ]
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "column_name": "bTag",
+          "data_type": "String",
+          "stats": [
+            {
+              "CardinalityStat": 3
+            },
+            {
+              "DensityStat": 1.0
+            },
+            {
+              "HistogramStat": {
+                "frequency_points": [
+                  [
+                    {
+                      "lower_bound": {
+                        "String": "x"
+                      },
+                      "upper_bound": {
+                        "String": "x"
+                      }
+                    },
+                    1
+                  ],
+                  [
+                    {
+                      "lower_bound": {
+                        "String": "y"
+                      },
+                      "upper_bound": {
+                        "String": "y"
+                      }
+                    },
+                    1
+                  ],
+                  [
+                    {
+                      "lower_bound": {
+                        "String": "z"
+                      },
+                      "upper_bound": {
+                        "String": "z"
+                      }
+                    },
+                    1
+                  ]
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "TableA",
+      "file_id": "TableA",
+      "column_specs": [
+        {
+          "column_name": "aId",
+          "data_type": "Int64",
+          "stats": [
+            {
+              "RangeStat": {
+                "lower_bound": {
+                  "Int64": 1
+                },
+                "upper_bound": {
+                  "Int64": 3
+                }
+              }
+            },
+            {
+              "CardinalityStat": 3
+            },
+            {
+              "DensityStat": 1.0
+            },
+            {
+              "HistogramStat": {
+                "frequency_points": [
+                  [
+                    {
+                      "lower_bound": {
+                        "Int64": 1
+                      },
+                      "upper_bound": {
+                        "Int64": 1
+                      }
+                    },
+                    1
+                  ],
+                  [
+                    {
+                      "lower_bound": {
+                        "Int64": 2
+                      },
+                      "upper_bound": {
+                        "Int64": 2
+                      }
+                    },
+                    1
+                  ],
+                  [
+                    {
+                      "lower_bound": {
+                        "Int64": 3
+                      },
+                      "upper_bound": {
+                        "Int64": 3
+                      }
+                    },
+                    1
+                  ]
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "column_name": "aName",
+          "data_type": "String",
+          "stats": [
+            {
+              "CardinalityStat": 3
+            },
+            {
+              "DensityStat": 1.0
+            },
+            {
+              "HistogramStat": {
+                "frequency_points": [
+                  [
+                    {
+                      "lower_bound": {
+                        "String": "alpha"
+                      },
+                      "upper_bound": {
+                        "String": "alpha"
+                      }
+                    },
+                    1
+                  ],
+                  [
+                    {
+                      "lower_bound": {
+                        "String": "beta"
+                      },
+                      "upper_bound": {
+                        "String": "beta"
+                      }
+                    },
+                    1
+                  ],
+                  [
+                    {
+                      "lower_bound": {
+                        "String": "gamma"
+                      },
+                      "upper_bound": {
+                        "String": "gamma"
+                      }
+                    },
+                    1
+                  ]
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "column_name": "aValue",
+          "data_type": "Int64",
+          "stats": [
+            {
+              "RangeStat": {
+                "lower_bound": {
+                  "Int64": 10
+                },
+                "upper_bound": {
+                  "Int64": 30
+                }
+              }
+            },
+            {
+              "CardinalityStat": 3
+            },
+            {
+              "DensityStat": 1.0
+            },
+            {
+              "HistogramStat": {
+                "frequency_points": [
+                  [
+                    {
+                      "lower_bound": {
+                        "Int64": 10
+                      },
+                      "upper_bound": {
+                        "Int64": 10
+                      }
+                    },
+                    1
+                  ],
+                  [
+                    {
+                      "lower_bound": {
+                        "Int64": 20
+                      },
+                      "upper_bound": {
+                        "Int64": 20
+                      }
+                    },
+                    1
+                  ],
+                  [
+                    {
+                      "lower_bound": {
+                        "Int64": 30
+                      },
+                      "upper_bound": {
+                        "Int64": 30
+                      }
+                    },
+                    1
+                  ]
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,22 @@
+{
+  "disk_config": {
+    "block_size": 4096,
+    "rpm": 7200.0,
+    "blocks_per_track": 1024,
+    "heads_per_cylinder": 4,
+    "total_cylinders": 500000,
+    "track_to_track_seek_ms": 0.8,
+    "full_stroke_seek_ms": 18.0,
+    "transfer_rate_mb_s": 150.0
+  },
+  "files": [
+    {
+      "id": "TableB",
+      "file_path": "/Users/arib/repos/coursework/MyAwesomeDB/local-validation/compiled/tiny/TableB.bin"
+    },
+    {
+      "id": "TableA",
+      "file_path": "/Users/arib/repos/coursework/MyAwesomeDB/local-validation/compiled/tiny/TableA.bin"
+    }
+  ]
+}

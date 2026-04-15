@@ -1,6 +1,6 @@
 use anyhow::{Context, Result, bail};
 use clap::Parser;
-use libc::{rlimit64, setrlimit64};
+use libc::{rlimit, setrlimit};
 use monitor_config::{
     MonitorConfig,
     monitor_config::{DatabaseConfig, QueryConfig},
@@ -22,6 +22,21 @@ mod cli;
 mod fd_mapper;
 
 const MAX_COMMAND_LENGTH: u64 = 1024;
+
+fn setLimitOrPanic(resource: libc::c_int, rlimit: &rlimit, label: &str) {
+    if unsafe { setrlimit(resource, rlimit) } == 0 {
+        return;
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let _ = resource;
+        let _ = label;
+        return;
+    }
+
+    panic!("Unable to set {label}");
+}
 
 fn setup_disk_process(monitor_config: &MonitorConfig) -> Result<(Child, PipeReader, PipeWriter)> {
     let (disk_outbound_reader, disk_outbound_writer) = pipe()?;
@@ -68,30 +83,22 @@ fn setup_db_process(
                 FdMapping::new(db_to_monitor_writer.as_raw_fd(), 6, false),
             ]);
 
-            let mut rlimit = rlimit64 {
+            let mut rlimit = rlimit {
                 rlim_cur: memory_limit,
                 rlim_max: memory_limit,
             };
 
-            if setrlimit64(libc::RLIMIT_AS, &rlimit) != 0 {
-                panic!("Unable to set memory limit");
-            }
+            setLimitOrPanic(libc::RLIMIT_AS, &rlimit, "memory limit");
 
-            if setrlimit64(libc::RLIMIT_STACK, &rlimit) != 0 {
-                panic!("Unable to set stack limit");
-            }
+            setLimitOrPanic(libc::RLIMIT_STACK, &rlimit, "stack limit");
 
             rlimit.rlim_cur = 0;
             rlimit.rlim_max = 0;
-            if setrlimit64(libc::RLIMIT_FSIZE, &rlimit) != 0 {
-                panic!("Unable to set max file size limit");
-            }
+            setLimitOrPanic(libc::RLIMIT_FSIZE, &rlimit, "max file size limit");
 
             rlimit.rlim_cur = 1;
             rlimit.rlim_max = 1;
-            if setrlimit64(libc::RLIMIT_NPROC, &rlimit) != 0 {
-                panic!("Unable to set max processes limit");
-            }
+            setLimitOrPanic(libc::RLIMIT_NPROC, &rlimit, "max processes limit");
 
             Ok(())
         });

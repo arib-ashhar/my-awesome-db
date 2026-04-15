@@ -25,6 +25,7 @@ pub struct DatabaseEngine<DR: Read, DW: Write, MR: Read, MW: Write> {
     monitorClient: MonitorClient<MR, MW>,
     tableMap: HashMap<String, TableInfo>,
     nextScratchBlockId: u64,
+    freeScratchBlockIds: Vec<u64>,
     spillThresholdBytes: usize,
 }
 
@@ -42,6 +43,7 @@ impl<DR: Read, DW: Write, MR: Read, MW: Write> DatabaseEngine<DR, DW, MR, MW> {
             monitorClient: MonitorClient::new(monitorReader, monitorWriter),
             tableMap: HashMap::new(),
             nextScratchBlockId: 0,
+            freeScratchBlockIds: Vec::new(),
             spillThresholdBytes: 16 * 1024 * 1024,
         }
     }
@@ -129,11 +131,16 @@ impl<DR: Read, DW: Write, MR: Read, MW: Write> DatabaseEngine<DR, DW, MR, MW> {
                     relationWriter.pushRow(
                         projectRow(&row, &sourceIndexes),
                         &mut self.diskClient,
+                        &mut self.freeScratchBlockIds,
                         &mut self.nextScratchBlockId,
                     )?;
                 }
 
-                relationWriter.finish(&mut self.diskClient, &mut self.nextScratchBlockId)
+                relationWriter.finish(
+                    &mut self.diskClient,
+                    &mut self.freeScratchBlockIds,
+                    &mut self.nextScratchBlockId,
+                )
             }
             QueryOp::Sort(sortData) => {
                 let mut childRequiredColumns = requiredColumns.to_vec();
@@ -255,12 +262,17 @@ impl<DR: Read, DW: Write, MR: Read, MW: Write> DatabaseEngine<DR, DW, MR, MW> {
                 relationWriter.pushRow(
                     projectRow(&row, &outputIndexes),
                     &mut self.diskClient,
+                    &mut self.freeScratchBlockIds,
                     &mut self.nextScratchBlockId,
                 )?;
             }
         }
 
-        relationWriter.finish(&mut self.diskClient, &mut self.nextScratchBlockId)
+        relationWriter.finish(
+            &mut self.diskClient,
+            &mut self.freeScratchBlockIds,
+            &mut self.nextScratchBlockId,
+        )
     }
 
     fn executeCross(&mut self, crossData: &CrossData, requiredColumns: &[String]) -> Result<Relation> {
@@ -584,6 +596,9 @@ impl<DR: Read, DW: Write, MR: Read, MW: Write> DatabaseEngine<DR, DW, MR, MW> {
                 startIndex = endIndex;
             }
 
+            for relation in &runRelations {
+                self.releaseRelationScratch(relation);
+            }
             runRelations = nextRuns;
         }
 
@@ -629,12 +644,17 @@ impl<DR: Read, DW: Write, MR: Read, MW: Write> DatabaseEngine<DR, DW, MR, MW> {
             relationWriter.pushRow(
                 currentRows[bestIndex].take().unwrap(),
                 &mut self.diskClient,
+                &mut self.freeScratchBlockIds,
                 &mut self.nextScratchBlockId,
             )?;
             currentRows[bestIndex] = rowCursors[bestIndex].nextRow(&mut self.diskClient)?;
         }
 
-        relationWriter.finish(&mut self.diskClient, &mut self.nextScratchBlockId)
+        relationWriter.finish(
+            &mut self.diskClient,
+            &mut self.freeScratchBlockIds,
+            &mut self.nextScratchBlockId,
+        )
     }
 
     fn executePartitionedJoin(
@@ -661,7 +681,11 @@ impl<DR: Read, DW: Write, MR: Read, MW: Write> DatabaseEngine<DR, DW, MR, MW> {
             &mut relationWriter,
         )?;
 
-        relationWriter.finish(&mut self.diskClient, &mut self.nextScratchBlockId)
+        relationWriter.finish(
+            &mut self.diskClient,
+            &mut self.freeScratchBlockIds,
+            &mut self.nextScratchBlockId,
+        )
     }
 
     fn executePartitionedJoinRecursive(
@@ -743,6 +767,13 @@ impl<DR: Read, DW: Write, MR: Read, MW: Write> DatabaseEngine<DR, DW, MR, MW> {
             }
         }
 
+        for partition in &leftPartitions {
+            self.releaseScratchRelation(partition);
+        }
+        for partition in &rightPartitions {
+            self.releaseScratchRelation(partition);
+        }
+
         Ok(())
     }
 
@@ -778,6 +809,7 @@ impl<DR: Read, DW: Write, MR: Read, MW: Write> DatabaseEngine<DR, DW, MR, MW> {
                             relationWriter.pushRow(
                                 projectRow(&joinedRow, outputIndexes),
                                 &mut self.diskClient,
+                                &mut self.freeScratchBlockIds,
                                 &mut self.nextScratchBlockId,
                             )?;
                         }
@@ -802,6 +834,7 @@ impl<DR: Read, DW: Write, MR: Read, MW: Write> DatabaseEngine<DR, DW, MR, MW> {
                             relationWriter.pushRow(
                                 projectRow(&joinedRow, outputIndexes),
                                 &mut self.diskClient,
+                                &mut self.freeScratchBlockIds,
                                 &mut self.nextScratchBlockId,
                             )?;
                         }
@@ -811,6 +844,25 @@ impl<DR: Read, DW: Write, MR: Read, MW: Write> DatabaseEngine<DR, DW, MR, MW> {
         }
 
         Ok(())
+    }
+
+    fn allocateScratchBlockId(&mut self) -> u64 {
+        self.freeScratchBlockIds.pop().unwrap_or_else(|| {
+            let blockId = self.nextScratchBlockId;
+            self.nextScratchBlockId += 1;
+            blockId
+        })
+    }
+
+    fn releaseScratchRelation(&mut self, scratchRelation: &ScratchRelation) {
+        self.freeScratchBlockIds
+            .extend(scratchRelation.blockIds.iter().rev().copied());
+    }
+
+    fn releaseRelationScratch(&mut self, relation: &Relation) {
+        if let RelationStorage::Scratch(scratchRelation) = &relation.storage {
+            self.releaseScratchRelation(scratchRelation);
+        }
     }
 
     fn executeNestedLoopProduct(
@@ -836,6 +888,7 @@ impl<DR: Read, DW: Write, MR: Read, MW: Write> DatabaseEngine<DR, DW, MR, MW> {
                         relationWriter.pushRow(
                             projectRow(&joinedRow, outputIndexes),
                             &mut self.diskClient,
+                            &mut self.freeScratchBlockIds,
                             &mut self.nextScratchBlockId,
                         )?;
                     }
@@ -851,6 +904,7 @@ impl<DR: Read, DW: Write, MR: Read, MW: Write> DatabaseEngine<DR, DW, MR, MW> {
                         relationWriter.pushRow(
                             projectRow(&joinedRow, outputIndexes),
                             &mut self.diskClient,
+                            &mut self.freeScratchBlockIds,
                             &mut self.nextScratchBlockId,
                         )?;
                     }
@@ -858,7 +912,11 @@ impl<DR: Read, DW: Write, MR: Read, MW: Write> DatabaseEngine<DR, DW, MR, MW> {
             }
         }
 
-        relationWriter.finish(&mut self.diskClient, &mut self.nextScratchBlockId)
+        relationWriter.finish(
+            &mut self.diskClient,
+            &mut self.freeScratchBlockIds,
+            &mut self.nextScratchBlockId,
+        )
     }
 
     fn partitionRelation(
@@ -880,6 +938,7 @@ impl<DR: Read, DW: Write, MR: Read, MW: Write> DatabaseEngine<DR, DW, MR, MW> {
                     partitionWriters[partitionIndex].pushRow(
                         row,
                         &mut self.diskClient,
+                        &mut self.freeScratchBlockIds,
                         &mut self.nextScratchBlockId,
                     )?;
                 }
@@ -908,6 +967,7 @@ impl<DR: Read, DW: Write, MR: Read, MW: Write> DatabaseEngine<DR, DW, MR, MW> {
                         partitionWriters[partitionIndex].pushRow(
                             &row,
                             &mut self.diskClient,
+                            &mut self.freeScratchBlockIds,
                             &mut self.nextScratchBlockId,
                         )?;
                     }
@@ -917,7 +977,11 @@ impl<DR: Read, DW: Write, MR: Read, MW: Write> DatabaseEngine<DR, DW, MR, MW> {
 
         let mut partitions = Vec::new();
         for partitionWriter in &mut partitionWriters {
-            partitions.push(partitionWriter.finish(&mut self.diskClient, &mut self.nextScratchBlockId)?);
+            partitions.push(partitionWriter.finish(
+                &mut self.diskClient,
+                &mut self.freeScratchBlockIds,
+                &mut self.nextScratchBlockId,
+            )?);
         }
         Ok(partitions)
     }
@@ -944,11 +1008,20 @@ impl<DR: Read, DW: Write, MR: Read, MW: Write> DatabaseEngine<DR, DW, MR, MW> {
         let mut rowCursor = RowCursor::new(relation);
         while let Some(row) = rowCursor.nextRow(&mut self.diskClient)? {
             if evaluatePredicates(&relation.schema, &row, predicates)? {
-                relationWriter.pushRow(row, &mut self.diskClient, &mut self.nextScratchBlockId)?;
+                relationWriter.pushRow(
+                    row,
+                    &mut self.diskClient,
+                    &mut self.freeScratchBlockIds,
+                    &mut self.nextScratchBlockId,
+                )?;
             }
         }
 
-        relationWriter.finish(&mut self.diskClient, &mut self.nextScratchBlockId)
+        relationWriter.finish(
+            &mut self.diskClient,
+            &mut self.freeScratchBlockIds,
+            &mut self.nextScratchBlockId,
+        )
     }
 
     fn materializeRelationRows(&mut self, relation: &Relation) -> Result<Vec<Row>> {
@@ -1047,10 +1120,9 @@ impl<DR: Read, DW: Write, MR: Read, MW: Write> DatabaseEngine<DR, DW, MR, MW> {
 
             if currentOffset + rowBytes.len() > payloadCapacity {
                 currentBlock[payloadCapacity..blockSize].copy_from_slice(&currentRowCount.to_le_bytes());
-                let blockId = self.nextScratchBlockId;
+                let blockId = self.allocateScratchBlockId();
                 self.diskClient.putBlock(blockId, &currentBlock)?;
                 blockIds.push(blockId);
-                self.nextScratchBlockId += 1;
 
                 currentBlock.fill(0);
                 currentOffset = 0;
@@ -1064,10 +1136,9 @@ impl<DR: Read, DW: Write, MR: Read, MW: Write> DatabaseEngine<DR, DW, MR, MW> {
 
         if currentRowCount > 0 {
             currentBlock[payloadCapacity..blockSize].copy_from_slice(&currentRowCount.to_le_bytes());
-            let blockId = self.nextScratchBlockId;
+            let blockId = self.allocateScratchBlockId();
             self.diskClient.putBlock(blockId, &currentBlock)?;
             blockIds.push(blockId);
-            self.nextScratchBlockId += 1;
         }
 
         Ok(ScratchRelation {
@@ -1318,6 +1389,7 @@ impl ScratchRelationWriter {
         &mut self,
         row: &Row,
         diskClient: &mut DiskClient<DR, DW>,
+        freeScratchBlockIds: &mut Vec<u64>,
         nextScratchBlockId: &mut u64,
     ) -> Result<()> {
         let rowBytes = encodeRow(row)?;
@@ -1327,7 +1399,7 @@ impl ScratchRelationWriter {
         }
 
         if self.currentOffset + rowBytes.len() > payloadCapacity {
-            self.flushToDisk(diskClient, nextScratchBlockId)?;
+            self.flushToDisk(diskClient, freeScratchBlockIds, nextScratchBlockId)?;
         }
 
         self.currentBlock[self.currentOffset..self.currentOffset + rowBytes.len()]
@@ -1352,6 +1424,7 @@ impl ScratchRelationWriter {
     fn flushToDisk<DR: Read, DW: Write>(
         &mut self,
         diskClient: &mut DiskClient<DR, DW>,
+        freeScratchBlockIds: &mut Vec<u64>,
         nextScratchBlockId: &mut u64,
     ) -> Result<()> {
         if self.currentRowCount == 0 {
@@ -1359,10 +1432,9 @@ impl ScratchRelationWriter {
         }
 
         self.flushCurrentBlockBytes()?;
-        let blockId = *nextScratchBlockId;
+        let blockId = allocateScratchBlockId(freeScratchBlockIds, nextScratchBlockId);
         diskClient.putBlock(blockId, &self.currentBlock)?;
         self.blockIds.push(blockId);
-        *nextScratchBlockId += 1;
 
         self.currentBlock.fill(0);
         self.currentOffset = 0;
@@ -1373,9 +1445,10 @@ impl ScratchRelationWriter {
     fn finish<DR: Read, DW: Write>(
         &mut self,
         diskClient: &mut DiskClient<DR, DW>,
+        freeScratchBlockIds: &mut Vec<u64>,
         nextScratchBlockId: &mut u64,
     ) -> Result<ScratchRelation> {
-        self.flushToDisk(diskClient, nextScratchBlockId)?;
+        self.flushToDisk(diskClient, freeScratchBlockIds, nextScratchBlockId)?;
 
         Ok(ScratchRelation {
             blockIds: self.blockIds.clone(),
@@ -1408,10 +1481,11 @@ impl RelationWriter {
         &mut self,
         row: Row,
         diskClient: &mut DiskClient<DR, DW>,
+        freeScratchBlockIds: &mut Vec<u64>,
         nextScratchBlockId: &mut u64,
     ) -> Result<()> {
         if let Some(scratchWriter) = &mut self.scratchWriter {
-            return scratchWriter.pushRow(&row, diskClient, nextScratchBlockId);
+            return scratchWriter.pushRow(&row, diskClient, freeScratchBlockIds, nextScratchBlockId);
         }
 
         let rowBytes = estimateRowBytes(&row);
@@ -1423,9 +1497,9 @@ impl RelationWriter {
 
         let mut scratchWriter = ScratchRelationWriter::new(diskClient.blockSize as usize);
         for memoryRow in &self.memoryRows {
-            scratchWriter.pushRow(memoryRow, diskClient, nextScratchBlockId)?;
+            scratchWriter.pushRow(memoryRow, diskClient, freeScratchBlockIds, nextScratchBlockId)?;
         }
-        scratchWriter.pushRow(&row, diskClient, nextScratchBlockId)?;
+        scratchWriter.pushRow(&row, diskClient, freeScratchBlockIds, nextScratchBlockId)?;
         self.memoryRows.clear();
         self.memoryBytes = 0;
         self.scratchWriter = Some(scratchWriter);
@@ -1435,10 +1509,12 @@ impl RelationWriter {
     fn finish<DR: Read, DW: Write>(
         self,
         diskClient: &mut DiskClient<DR, DW>,
+        freeScratchBlockIds: &mut Vec<u64>,
         nextScratchBlockId: &mut u64,
     ) -> Result<Relation> {
         if let Some(mut scratchWriter) = self.scratchWriter {
-            let scratchRelation = scratchWriter.finish(diskClient, nextScratchBlockId)?;
+            let scratchRelation =
+                scratchWriter.finish(diskClient, freeScratchBlockIds, nextScratchBlockId)?;
             return Ok(Relation {
                 schema: self.schema,
                 storage: RelationStorage::Scratch(scratchRelation),
@@ -1816,6 +1892,14 @@ fn relationRowCount(relation: &Relation) -> u64 {
         RelationStorage::Memory(rows) => rows.len() as u64,
         RelationStorage::Scratch(scratchRelation) => scratchRelation.rowCount,
     }
+}
+
+fn allocateScratchBlockId(freeScratchBlockIds: &mut Vec<u64>, nextScratchBlockId: &mut u64) -> u64 {
+    freeScratchBlockIds.pop().unwrap_or_else(|| {
+        let blockId = *nextScratchBlockId;
+        *nextScratchBlockId += 1;
+        blockId
+    })
 }
 
 fn estimateRelationBytes(relation: &Relation, blockSize: usize) -> usize {

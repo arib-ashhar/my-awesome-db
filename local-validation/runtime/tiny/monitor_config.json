@@ -1,0 +1,94 @@
+{
+  "disk_config": {
+    "disk_prog": "/Users/arib/repos/coursework/MyAwesomeDB/my-awesome-db/target/release/disk",
+    "disk_prog_config": "/Users/arib/repos/coursework/MyAwesomeDB/local-validation/runtime/tiny/disk_sim_config.json"
+  },
+  "database_config": {
+    "database_prog": "/Users/arib/repos/coursework/MyAwesomeDB/my-awesome-db/target/release/database",
+    "database_prog_config": "/Users/arib/repos/coursework/MyAwesomeDB/local-validation/runtime/tiny/db_config.json"
+  },
+  "query_configs": [
+    {
+      "execution_name": "Sorted Scan",
+      "disabled": false,
+      "query": {
+        "root": {
+          "Sort": {
+            "sort_specs": [
+              {
+                "column_name": "aId",
+                "ascending": true
+              }
+            ],
+            "underlying": {
+              "Scan": {
+                "table_id": "TableA"
+              }
+            }
+          }
+        }
+      },
+      "expected_output_file": "/Users/arib/repos/coursework/MyAwesomeDB/local-validation/runtime/tiny/expected_1.csv",
+      "memory_limit_mb": 64
+    },
+    {
+      "execution_name": "Sorted Equality Join",
+      "disabled": false,
+      "query": {
+        "root": {
+          "Project": {
+            "column_name_map": [
+              [
+                "aName",
+                "aName"
+              ],
+              [
+                "bTag",
+                "bTag"
+              ]
+            ],
+            "underlying": {
+              "Sort": {
+                "sort_specs": [
+                  {
+                    "column_name": "aId",
+                    "ascending": true
+                  }
+                ],
+                "underlying": {
+                  "Filter": {
+                    "predicates": [
+                      {
+                        "column_name": "aId",
+                        "operator": "EQ",
+                        "value": {
+                          "Column": "bId"
+                        }
+                      }
+                    ],
+                    "underlying": {
+                      "Cross": {
+                        "left": {
+                          "Scan": {
+                            "table_id": "TableA"
+                          }
+                        },
+                        "right": {
+                          "Scan": {
+                            "table_id": "TableB"
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "expected_output_file": "/Users/arib/repos/coursework/MyAwesomeDB/local-validation/runtime/tiny/expected_2.csv",
+      "memory_limit_mb": 64
+    }
+  ]
+}
