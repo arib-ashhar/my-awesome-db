@@ -199,7 +199,7 @@ impl<DR: Read, DW: Write, MR: Read, MW: Write> DatabaseEngine<DR, DW, MR, MW> {
         let startBlockId = self.diskClient.getFileStartBlock(&tableInfo.fileId)?;
         let numBlocks = self.diskClient.getFileNumBlocks(&tableInfo.fileId)?;
         let batchBlocks = 32u64;
-        let mut rows = Vec::new();
+        let mut relationWriter = RelationWriter::new(schema.clone(), self.spillThresholdBytes);
 
         let fullColumnSpecs = tableInfo
             .columns
@@ -225,18 +225,39 @@ impl<DR: Read, DW: Write, MR: Read, MW: Write> DatabaseEngine<DR, DW, MR, MW> {
             for batchIndex in 0..currentBatch as usize {
                 let startOffset = batchIndex * self.diskClient.blockSize as usize;
                 let endOffset = startOffset + self.diskClient.blockSize as usize;
-                decodeBlockRows(
-                    &blockBytes[startOffset..endOffset],
-                    &fullColumnSpecs,
-                    &selectedIndexes,
-                    &mut rows,
-                )?;
+                let blockBytes = &blockBytes[startOffset..endOffset];
+                let rowCount =
+                    u16::from_le_bytes([blockBytes[blockBytes.len() - 2], blockBytes[blockBytes.len() - 1]]);
+                let mut currentOffset = 0usize;
+
+                for _ in 0..rowCount {
+                    let mut values = Vec::with_capacity(selectedIndexes.len());
+                    for (columnIndex, columnSpec) in fullColumnSpecs.iter().enumerate() {
+                        let (value, nextOffset) =
+                            decodeValue(blockBytes, currentOffset, &columnSpec.data_type)?;
+                        if selectedIndexes.contains(&columnIndex) {
+                            values.push(value);
+                        }
+                        currentOffset = nextOffset;
+                    }
+
+                    relationWriter.pushRow(
+                        Row { values },
+                        &mut self.diskClient,
+                        &mut self.freeScratchBlockIds,
+                        &mut self.nextScratchBlockId,
+                    )?;
+                }
             }
 
             processedBlocks += currentBatch;
         }
 
-        self.maybeSpillRelation(Relation::fromMemory(schema, rows))
+        relationWriter.finish(
+            &mut self.diskClient,
+            &mut self.freeScratchBlockIds,
+            &mut self.nextScratchBlockId,
+        )
     }
 
     fn executeFilter(&mut self, filterData: &FilterData, requiredColumns: &[String]) -> Result<Relation> {
