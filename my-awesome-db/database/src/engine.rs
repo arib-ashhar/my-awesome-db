@@ -140,21 +140,23 @@ impl<DR: Read, DW: Write, MR: Read, MW: Write> DatabaseEngine<DR, DW, MR, MW> {
                 }
 
                 let childRelation = self.executeNode(sortData.underlying.as_ref(), &childRequiredColumns)?;
-                let mut childRows = self.materializeRelationRows(&childRelation)?;
-                if !self.canSkipSort(&childRelation.schema, &sortData.sort_specs) {
-                    childRows.sort_by(|leftRow, rightRow| {
-                        compareRows(&childRelation.schema, leftRow, rightRow, &sortData.sort_specs)
-                    });
+                let outputSchema = childRelation.schema.projectToRequired(requiredColumns)?;
+                if self.canSkipSort(&childRelation.schema, &sortData.sort_specs) {
+                    let childRows = self.materializeRelationRows(&childRelation)?;
+                    let outputIndexes = childRelation.schema.indexesForRequired(requiredColumns)?;
+                    let outputRows = childRows
+                        .iter()
+                        .map(|row| projectRow(row, &outputIndexes))
+                        .collect::<Vec<_>>();
+                    return self.maybeSpillRelation(Relation::fromMemory(outputSchema, outputRows));
                 }
 
-                let outputSchema = childRelation.schema.projectToRequired(requiredColumns)?;
-                let outputIndexes = childRelation.schema.indexesForRequired(requiredColumns)?;
-                let outputRows = childRows
-                    .iter()
-                    .map(|row| projectRow(row, &outputIndexes))
-                    .collect::<Vec<_>>();
-
-                self.maybeSpillRelation(Relation::fromMemory(outputSchema, outputRows))
+                self.executeExternalSort(
+                    &childRelation,
+                    &sortData.sort_specs,
+                    &outputSchema,
+                    requiredColumns,
+                )
             }
             QueryOp::Cross(crossData) => self.executeCross(crossData, requiredColumns),
         }
@@ -475,6 +477,197 @@ impl<DR: Read, DW: Write, MR: Read, MW: Write> DatabaseEngine<DR, DW, MR, MW> {
                 Ok(outputColumns)
             }
         }
+    }
+
+    fn executeExternalSort(
+        &mut self,
+        relation: &Relation,
+        sortSpecs: &[SortSpec],
+        outputSchema: &RelationSchema,
+        requiredColumns: &[String],
+    ) -> Result<Relation> {
+        let outputIndexes = relation.schema.indexesForRequired(requiredColumns)?;
+        let runThresholdBytes = (self.spillThresholdBytes / 2).max(4 * 1024 * 1024);
+        let mut currentChunk = Vec::new();
+        let mut currentChunkBytes = 0usize;
+        let mut runRelations = Vec::new();
+
+        match &relation.storage {
+            RelationStorage::Memory(rows) => {
+                for row in rows {
+                    self.pushSortChunkRow(
+                        row.clone(),
+                        &relation.schema,
+                        sortSpecs,
+                        &outputIndexes,
+                        outputSchema,
+                        runThresholdBytes,
+                        &mut currentChunk,
+                        &mut currentChunkBytes,
+                        &mut runRelations,
+                    )?;
+                }
+            }
+            RelationStorage::Scratch(scratchRelation) => {
+                for blockId in &scratchRelation.blockIds {
+                    let blockBytes = self.diskClient.getBlock(*blockId)?;
+                    let rowCount = u16::from_le_bytes([
+                        blockBytes[blockBytes.len() - 2],
+                        blockBytes[blockBytes.len() - 1],
+                    ]);
+                    let mut currentOffset = 0usize;
+
+                    for _ in 0..rowCount {
+                        let mut values = Vec::with_capacity(relation.schema.columns.len());
+                        for columnMeta in &relation.schema.columns {
+                            let (value, nextOffset) =
+                                decodeValue(&blockBytes, currentOffset, &columnMeta.dataType)?;
+                            values.push(value);
+                            currentOffset = nextOffset;
+                        }
+
+                        self.pushSortChunkRow(
+                            Row { values },
+                            &relation.schema,
+                            sortSpecs,
+                            &outputIndexes,
+                            outputSchema,
+                            runThresholdBytes,
+                            &mut currentChunk,
+                            &mut currentChunkBytes,
+                            &mut runRelations,
+                        )?;
+                    }
+                }
+            }
+        }
+
+        if !currentChunk.is_empty() || runRelations.is_empty() {
+            let runRelation = self.flushSortedRun(
+                &relation.schema,
+                sortSpecs,
+                &outputIndexes,
+                outputSchema,
+                &mut currentChunk,
+            )?;
+            runRelations.push(runRelation);
+        }
+
+        self.mergeSortedRuns(outputSchema.clone(), sortSpecs, runRelations)
+    }
+
+    fn pushSortChunkRow(
+        &mut self,
+        row: Row,
+        inputSchema: &RelationSchema,
+        sortSpecs: &[SortSpec],
+        outputIndexes: &[usize],
+        outputSchema: &RelationSchema,
+        runThresholdBytes: usize,
+        currentChunk: &mut Vec<Row>,
+        currentChunkBytes: &mut usize,
+        runRelations: &mut Vec<Relation>,
+    ) -> Result<()> {
+        *currentChunkBytes += estimateRowBytes(&row);
+        currentChunk.push(row);
+
+        if *currentChunkBytes >= runThresholdBytes {
+            let runRelation =
+                self.flushSortedRun(inputSchema, sortSpecs, outputIndexes, outputSchema, currentChunk)?;
+            runRelations.push(runRelation);
+            *currentChunkBytes = 0;
+        }
+
+        Ok(())
+    }
+
+    fn flushSortedRun(
+        &mut self,
+        inputSchema: &RelationSchema,
+        sortSpecs: &[SortSpec],
+        outputIndexes: &[usize],
+        outputSchema: &RelationSchema,
+        rows: &mut Vec<Row>,
+    ) -> Result<Relation> {
+        rows.sort_by(|leftRow, rightRow| compareRows(inputSchema, leftRow, rightRow, sortSpecs));
+        let outputRows = rows
+            .iter()
+            .map(|row| projectRow(row, outputIndexes))
+            .collect::<Vec<_>>();
+        rows.clear();
+        self.maybeSpillRelation(Relation::fromMemory(outputSchema.clone(), outputRows))
+    }
+
+    fn mergeSortedRuns(
+        &mut self,
+        outputSchema: RelationSchema,
+        sortSpecs: &[SortSpec],
+        mut runRelations: Vec<Relation>,
+    ) -> Result<Relation> {
+        if runRelations.len() == 1 {
+            return Ok(runRelations.remove(0));
+        }
+
+        let mergeFanIn = 8usize;
+        while runRelations.len() > 1 {
+            let mut nextRuns = Vec::new();
+            let mut startIndex = 0usize;
+
+            while startIndex < runRelations.len() {
+                let endIndex = (startIndex + mergeFanIn).min(runRelations.len());
+                let mergedRun =
+                    self.mergeRunGroup(outputSchema.clone(), sortSpecs, &runRelations[startIndex..endIndex])?;
+                nextRuns.push(mergedRun);
+                startIndex = endIndex;
+            }
+
+            runRelations = nextRuns;
+        }
+
+        Ok(runRelations.remove(0))
+    }
+
+    fn mergeRunGroup(
+        &mut self,
+        outputSchema: RelationSchema,
+        sortSpecs: &[SortSpec],
+        runRelations: &[Relation],
+    ) -> Result<Relation> {
+        let mut rowIters = Vec::new();
+        for relation in runRelations {
+            rowIters.push(self.materializeRelationRows(relation)?.into_iter());
+        }
+        let mut currentRows = Vec::new();
+
+        for rowIter in &mut rowIters {
+            currentRows.push(rowIter.next());
+        }
+
+        let mut mergedRows = Vec::new();
+        loop {
+            let mut bestIndex: Option<usize> = None;
+            for (runIndex, row) in currentRows.iter().enumerate() {
+                if let Some(candidateRow) = row {
+                    if let Some(existingIndex) = bestIndex {
+                        let existingRow = currentRows[existingIndex].as_ref().unwrap();
+                        if compareRows(&outputSchema, candidateRow, existingRow, sortSpecs) == Ordering::Less {
+                            bestIndex = Some(runIndex);
+                        }
+                    } else {
+                        bestIndex = Some(runIndex);
+                    }
+                }
+            }
+
+            let Some(bestIndex) = bestIndex else {
+                break;
+            };
+
+            mergedRows.push(currentRows[bestIndex].take().unwrap());
+            currentRows[bestIndex] = rowIters[bestIndex].next();
+        }
+
+        self.maybeSpillRelation(Relation::fromMemory(outputSchema, mergedRows))
     }
 
     fn maybeSpillRelation(&mut self, relation: Relation) -> Result<Relation> {
@@ -1131,21 +1324,21 @@ fn computeSpillThreshold(memoryLimitBytes: usize) -> usize {
     threshold.clamp(8 * 1024 * 1024, 32 * 1024 * 1024)
 }
 
-fn estimateRowsBytes(rows: &[Row]) -> usize {
-    rows.iter()
-        .map(|row| {
-            row.values
-                .iter()
-                .map(|value| match value {
-                    Data::Int32(_) => 4,
-                    Data::Int64(_) => 8,
-                    Data::Float32(_) => 4,
-                    Data::Float64(_) => 8,
-                    Data::String(text) => text.len() + 1,
-                })
-                .sum::<usize>()
+fn estimateRowBytes(row: &Row) -> usize {
+    row.values
+        .iter()
+        .map(|value| match value {
+            Data::Int32(_) => 4,
+            Data::Int64(_) => 8,
+            Data::Float32(_) => 4,
+            Data::Float64(_) => 8,
+            Data::String(text) => text.len() + 1,
         })
         .sum()
+}
+
+fn estimateRowsBytes(rows: &[Row]) -> usize {
+    rows.iter().map(estimateRowBytes).sum()
 }
 
 fn encodeRow(row: &Row) -> Result<Vec<u8>> {
